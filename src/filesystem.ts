@@ -1,0 +1,174 @@
+import { mkdir, open, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises'
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
+
+export interface FileEntry {
+  readonly name: string
+  readonly isDirectory: boolean
+}
+
+export interface WalkedFile {
+  readonly absolutePath: string
+  readonly relativePath: string
+}
+
+export class WorkspaceFiles {
+  readonly #parent: Promise<string>
+
+  constructor(readonly allowedParent: string) {
+    this.#parent = realpath(allowedParent)
+  }
+
+  async validateRoots(paths: readonly string[], createIfMissing = false): Promise<{ readonly paths: readonly string[]; readonly created: boolean }> {
+    const parent = await this.#parent
+    const roots: string[] = []
+    let created = false
+    for (const value of paths) {
+      const candidate = resolve(isAbsolute(value) ? value : resolve(parent, value))
+      if (!inside(parent, candidate)) throw new Error('Workspace path is outside the allowed parent.')
+      if (createIfMissing) {
+        try {
+          await stat(candidate)
+        } catch (error) {
+          if (!missing(error)) throw error
+          await mkdir(candidate, { recursive: true })
+          created = true
+        }
+      }
+      const root = await realpath(candidate)
+      if (!inside(parent, root) || !(await stat(root)).isDirectory()) throw new Error('Workspace path is invalid.')
+      roots.push(root)
+    }
+    if (roots.length === 0) throw new Error('At least one Workspace path is required.')
+    return { paths: roots, created }
+  }
+
+  async read(paths: readonly string[], path: string, fullAccess: boolean, maxBytes = 1048576): Promise<{ readonly content: string; readonly truncated: boolean }> {
+    const handle = await open(await this.existing(paths, path, fullAccess), 'r')
+    try {
+      const buffer = Buffer.alloc(maxBytes + 1)
+      let offset = 0
+      while (offset < buffer.byteLength) {
+        const { bytesRead } = await handle.read(buffer, offset, buffer.byteLength - offset, null)
+        if (bytesRead === 0) break
+        offset += bytesRead
+      }
+      return { content: buffer.subarray(0, Math.min(offset, maxBytes)).toString('utf8'), truncated: offset > maxBytes }
+    } finally {
+      await handle.close()
+    }
+  }
+
+  async write(paths: readonly string[], path: string, content: string, fullAccess: boolean): Promise<{ readonly path: string; readonly bytes: number }> {
+    const target = await this.target(paths, path, fullAccess)
+    await mkdir(dirname(target), { recursive: true })
+    const confirmed = await this.target(paths, path, fullAccess)
+    await writeFile(confirmed, content, 'utf8')
+    return { path: confirmed, bytes: Buffer.byteLength(content) }
+  }
+
+  async edit(paths: readonly string[], path: string, oldText: string, newText: string, replaceAll: boolean, fullAccess: boolean): Promise<{ readonly path: string; readonly replacements: number; readonly bytes: number }> {
+    const target = await this.existing(paths, path, fullAccess)
+    const source = await readFile(target, 'utf8')
+    const count = source.split(oldText).length - 1
+    if (count === 0) throw new Error('old_string was not found.')
+    if (!replaceAll && count !== 1) throw new Error('old_string is not unique.')
+    const updated = replaceAll ? source.replaceAll(oldText, newText) : source.replace(oldText, newText)
+    await writeFile(await this.existing(paths, path, fullAccess), updated, 'utf8')
+    return { path: target, replacements: replaceAll ? count : 1, bytes: Buffer.byteLength(updated) }
+  }
+
+  async browse(paths: readonly string[], path: string, fullAccess: boolean): Promise<{ readonly path: string; readonly entries: readonly FileEntry[] }> {
+    const target = await this.existing(paths, path || '.', fullAccess)
+    if (!(await stat(target)).isDirectory()) throw new Error('Browse path is not a directory.')
+    return { path: target, entries: await entries(target) }
+  }
+
+  async browseParent(path: string): Promise<{ readonly parent: string; readonly path: string; readonly entries: readonly FileEntry[] }> {
+    const parent = await this.#parent
+    const target = await realpath(resolve(parent, path || '.'))
+    if (!inside(parent, target) || !(await stat(target)).isDirectory()) throw new Error('Browse path is outside the allowed parent.')
+    return { parent, path: relative(parent, target).replaceAll(sep, '/'), entries: await entries(target) }
+  }
+
+  async *walk(paths: readonly string[], path: string, includeHidden: boolean, fullAccess: boolean): AsyncGenerator<WalkedFile> {
+    const roots = fullAccess && isAbsolute(path) ? [resolve(path)] : (await this.validateRoots(paths)).paths
+    const selected = !fullAccess && isAbsolute(path) ? roots.filter((root) => inside(root, resolve(path))) : roots
+    if (selected.length === 0) throw new Error('Path escapes the Workspace.')
+    for (const root of selected) {
+      const start = await this.existing([root], path || '.', fullAccess)
+      if (!fullAccess && !inside(root, start)) continue
+      yield* walk(root, start, includeHidden)
+    }
+  }
+
+  async existing(paths: readonly string[], path: string, fullAccess = false): Promise<string> {
+    const roots = fullAccess ? await rootsForFullAccess(paths) : (await this.validateRoots(paths)).paths
+    const candidate = await realpath(resolvePath(roots, path))
+    if (!fullAccess && !roots.some((root) => inside(root, candidate))) throw new Error('Path escapes the Workspace.')
+    return candidate
+  }
+
+  async target(paths: readonly string[], path: string, fullAccess = false): Promise<string> {
+    const roots = fullAccess ? await rootsForFullAccess(paths) : (await this.validateRoots(paths)).paths
+    const candidate = resolvePath(roots, path)
+    const resolvedParent = await realpath(await nearestExisting(dirname(candidate)))
+    if (!fullAccess && !roots.some((root) => inside(root, resolvedParent))) throw new Error('Path escapes the Workspace.')
+    return candidate
+  }
+}
+
+async function entries(path: string): Promise<readonly FileEntry[]> {
+  return (await readdir(path, { withFileTypes: true }))
+    .filter((entry) => !entry.name.startsWith('.'))
+    .map((entry) => ({ name: entry.name, isDirectory: entry.isDirectory() }))
+    .sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0)
+}
+
+async function* walk(root: string, path: string, includeHidden: boolean): AsyncGenerator<WalkedFile> {
+  const info = await stat(path)
+  if (info.isFile()) {
+    yield { absolutePath: path, relativePath: relative(root, path).replaceAll(sep, '/') }
+    return
+  }
+  for (const entry of (await readdir(path, { withFileTypes: true })).sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0)) {
+    if ((!includeHidden && entry.name.startsWith('.')) || entry.isSymbolicLink()) continue
+    const child = resolve(path, entry.name)
+    if (entry.isDirectory()) yield* walk(root, child, includeHidden)
+    else if (entry.isFile()) yield { absolutePath: child, relativePath: relative(root, child).replaceAll(sep, '/') }
+  }
+}
+
+function resolvePath(roots: readonly string[], path: string): string {
+  const primary = roots[0]
+  if (primary === undefined) throw new Error('Workspace root is missing.')
+  return isAbsolute(path) ? resolve(path) : resolve(primary, path)
+}
+
+async function rootsForFullAccess(paths: readonly string[]): Promise<readonly string[]> {
+  if (paths.length === 0) throw new Error('At least one Workspace path is required.')
+  return Promise.all(paths.map((path) => realpath(resolve(path))))
+}
+
+async function nearestExisting(path: string): Promise<string> {
+  let current = path
+  for (;;) {
+    try {
+      await stat(current)
+      return current
+    } catch (error) {
+      if (!missing(error)) throw error
+      const parent = dirname(current)
+      if (parent === current) throw error
+      current = parent
+    }
+  }
+}
+
+function inside(root: string, candidate: string): boolean {
+  const relation = relative(root, candidate)
+  return relation === '' || (relation !== '..' && !relation.startsWith(`..${sep}`) && !isAbsolute(relation))
+}
+
+function missing(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT'
+}
