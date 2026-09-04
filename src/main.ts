@@ -48,6 +48,11 @@ const address = `${host}:${process.env.EXECUTOR_PORT ?? '50051'}`
 const allowedParent = resolve(process.env.EXECUTOR_ALLOWED_PARENT_DIR ?? process.cwd())
 const files = new WorkspaceFiles(allowedParent)
 const access = await ExecutorAccess.load(resolve(process.env.EXECUTOR_PAIR_PATH ?? 'config/pair.json'))
+// Limits for the before/after Workspace tree snapshot taken around terminal_command_run/git_run
+// (see snapshotAndRun below). A command can touch any number of files anywhere it likes, so this
+// is the only way to discover what changed; both limits bound the snapshot's time and memory cost.
+const snapshotMaxFiles = positive(Number(process.env.EXECUTOR_SNAPSHOT_MAX_FILES), 2000)
+const snapshotMaxFileBytes = positive(Number(process.env.EXECUTOR_SNAPSHOT_MAX_FILE_BYTES), 1048576)
 
 if (!loopback(host) && process.env.EXECUTOR_TLS_ENABLED !== 'true') throw new Error('TLS is required when the Executor listens outside loopback.')
 
@@ -59,11 +64,15 @@ server.addService(loaded.lens.executor.v1.Executor.service, {
   })),
   writeFile: unary(async (request) => {
     const result = await files.write(strings(request.workspace_paths), string(request.path), text(request.content), request.full_access === true)
-    return { relative_path: result.path, bytes: result.bytes }
+    return { relative_path: result.path, bytes: result.bytes, previous_existed: result.previousExisted, previous_content: result.previousContent }
   }),
   editFile: unary(async (request) => {
     const result = await files.edit(strings(request.workspace_paths), string(request.path), string(request.old_string), text(request.new_string), request.replace_all === true, request.full_access === true)
-    return { relative_path: result.path, replacements: result.replacements, bytes: result.bytes }
+    return { relative_path: result.path, replacements: result.replacements, bytes: result.bytes, previous_content: result.previousContent }
+  }),
+  deleteFile: unary(async (request) => {
+    const result = await files.delete(strings(request.workspace_paths), string(request.path), request.full_access === true)
+    return { relative_path: result.path, existed: result.existed }
   }),
   glob: unary(async (request, signal) => glob(request, signal)),
   grep: unary(async (request, signal) => grep(request, signal)),
@@ -170,13 +179,26 @@ async function grep(request: ObjectValue, signal: AbortSignal): Promise<ObjectVa
   return { matches, count: matches.length, truncated }
 }
 
-async function command(request: ObjectValue, signal: AbortSignal, git: boolean): ReturnType<typeof runProcess> {
+interface FileChange {
+  readonly relativePath: string
+  readonly existedBefore: boolean
+  readonly contentBefore: string
+  readonly contentAfter: string
+}
+
+interface CommandResult extends Awaited<ReturnType<typeof runProcess>> {
+  readonly changedFiles: readonly FileChange[]
+  readonly changedFilesTruncated: boolean
+}
+
+async function command(request: ObjectValue, signal: AbortSignal, git: boolean): Promise<CommandResult> {
   const roots = (await files.validateRoots(strings(request.workspace_paths))).paths
   const fullAccess = request.full_access === true
   const cwd = await files.existing(roots, optionalString(request.cwd) ?? '.', fullAccess)
   const args = strings(request.args)
   if (git) await validateGitPaths(roots, cwd, args, fullAccess)
-  return runProcess(
+  const before = await files.snapshotTree(roots, '.', fullAccess, snapshotMaxFiles, snapshotMaxFileBytes)
+  const result = await runProcess(
     git ? 'git' : string(request.command),
     args,
     cwd,
@@ -185,6 +207,20 @@ async function command(request: ObjectValue, signal: AbortSignal, git: boolean):
     signal,
     git ? {} : stringRecord(request.env)
   )
+  const after = await files.snapshotTree(roots, '.', fullAccess, snapshotMaxFiles, snapshotMaxFileBytes)
+  return { ...result, changedFiles: diffSnapshots(before.files, after.files), changedFilesTruncated: before.truncated || after.truncated }
+}
+
+function diffSnapshots(before: ReadonlyMap<string, string>, after: ReadonlyMap<string, string>): readonly FileChange[] {
+  const changes: FileChange[] = []
+  for (const [relativePath, content] of before) {
+    const afterContent = after.get(relativePath)
+    if (afterContent !== content) changes.push({ relativePath, existedBefore: true, contentBefore: content, contentAfter: afterContent ?? '' })
+  }
+  for (const [relativePath, content] of after) {
+    if (!before.has(relativePath)) changes.push({ relativePath, existedBefore: false, contentBefore: '', contentAfter: content })
+  }
+  return changes
 }
 
 async function validateGitPaths(roots: readonly string[], cwd: string, args: readonly string[], fullAccess: boolean): Promise<void> {
@@ -227,7 +263,7 @@ async function internetSearch(query: string, limit: number, signal: AbortSignal)
   }
 }
 
-function processResponse(result: Awaited<ReturnType<typeof runProcess>>): ObjectValue {
+function processResponse(result: CommandResult): ObjectValue {
   if (result.startError !== null) throw new Error(result.startError)
   return {
     exit_code: result.exitCode,
@@ -236,7 +272,9 @@ function processResponse(result: Awaited<ReturnType<typeof runProcess>>): Object
     stderr: result.stderr,
     duration_ms: Math.round(result.durationMs),
     stdout_truncated: result.stdoutTruncated,
-    stderr_truncated: result.stderrTruncated
+    stderr_truncated: result.stderrTruncated,
+    changed_files: result.changedFiles.map((change) => ({ relative_path: change.relativePath, existed_before: change.existedBefore, content_before: change.contentBefore, content_after: change.contentAfter })),
+    changed_files_truncated: result.changedFilesTruncated
   }
 }
 

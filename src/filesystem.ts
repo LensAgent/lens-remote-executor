@@ -1,4 +1,4 @@
-import { mkdir, open, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises'
+import { mkdir, open, readFile, readdir, realpath, stat, unlink, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 
 export interface FileEntry {
@@ -58,15 +58,16 @@ export class WorkspaceFiles {
     }
   }
 
-  async write(paths: readonly string[], path: string, content: string, fullAccess: boolean): Promise<{ readonly path: string; readonly bytes: number }> {
+  async write(paths: readonly string[], path: string, content: string, fullAccess: boolean): Promise<{ readonly path: string; readonly bytes: number; readonly previousExisted: boolean; readonly previousContent: string }> {
     const target = await this.target(paths, path, fullAccess)
     await mkdir(dirname(target), { recursive: true })
     const confirmed = await this.target(paths, path, fullAccess)
+    const previous = await readIfExists(confirmed)
     await writeFile(confirmed, content, 'utf8')
-    return { path: confirmed, bytes: Buffer.byteLength(content) }
+    return { path: confirmed, bytes: Buffer.byteLength(content), previousExisted: previous.existed, previousContent: previous.content }
   }
 
-  async edit(paths: readonly string[], path: string, oldText: string, newText: string, replaceAll: boolean, fullAccess: boolean): Promise<{ readonly path: string; readonly replacements: number; readonly bytes: number }> {
+  async edit(paths: readonly string[], path: string, oldText: string, newText: string, replaceAll: boolean, fullAccess: boolean): Promise<{ readonly path: string; readonly replacements: number; readonly bytes: number; readonly previousContent: string }> {
     const target = await this.existing(paths, path, fullAccess)
     const source = await readFile(target, 'utf8')
     const count = source.split(oldText).length - 1
@@ -74,7 +75,48 @@ export class WorkspaceFiles {
     if (!replaceAll && count !== 1) throw new Error('old_string is not unique.')
     const updated = replaceAll ? source.replaceAll(oldText, newText) : source.replace(oldText, newText)
     await writeFile(await this.existing(paths, path, fullAccess), updated, 'utf8')
-    return { path: target, replacements: replaceAll ? count : 1, bytes: Buffer.byteLength(updated) }
+    return { path: target, replacements: replaceAll ? count : 1, bytes: Buffer.byteLength(updated), previousContent: source }
+  }
+
+  // Reads every file under the Workspace root(s) as UTF-8 text, for diffing before/after a
+  // terminal_command_run or git_run Call (neither of which is limited to touching only files it
+  // was told about). Hidden entries and symlinks are excluded, matching walk()'s defaults.
+  // Files are skipped (not read) once maxFiles is reached or a single file exceeds maxFileBytes;
+  // either case sets truncated so the caller can flag the recorded snapshot as incomplete.
+  async snapshotTree(paths: readonly string[], path: string, fullAccess: boolean, maxFiles: number, maxFileBytes: number): Promise<{ readonly files: ReadonlyMap<string, string>; readonly truncated: boolean }> {
+    const files = new Map<string, string>()
+    let truncated = false
+    for await (const file of this.walk(paths, path, false, fullAccess)) {
+      if (files.size >= maxFiles) {
+        truncated = true
+        break
+      }
+      try {
+        const info = await stat(file.absolutePath)
+        if (!info.isFile() || info.size > maxFileBytes) {
+          truncated = true
+          continue
+        }
+        files.set(file.relativePath, await readFile(file.absolutePath, 'utf8'))
+      } catch {
+        truncated = true
+      }
+    }
+    return { files, truncated }
+  }
+
+  // Used to revert a write_file/terminal_command_run/git_run Call that created a file that did
+  // not exist before. Deleting an already-missing path is not an error: revert should be safe to
+  // retry.
+  async delete(paths: readonly string[], path: string, fullAccess: boolean): Promise<{ readonly path: string; readonly existed: boolean }> {
+    const target = await this.target(paths, path, fullAccess)
+    try {
+      await unlink(target)
+      return { path: target, existed: true }
+    } catch (error) {
+      if (missing(error)) return { path: target, existed: false }
+      throw error
+    }
   }
 
   async browse(paths: readonly string[], path: string, fullAccess: boolean): Promise<{ readonly path: string; readonly entries: readonly FileEntry[] }> {
@@ -171,4 +213,13 @@ function inside(root: string, candidate: string): boolean {
 
 function missing(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT'
+}
+
+async function readIfExists(path: string): Promise<{ readonly existed: boolean; readonly content: string }> {
+  try {
+    return { existed: true, content: await readFile(path, 'utf8') }
+  } catch (error) {
+    if (missing(error)) return { existed: false, content: '' }
+    throw error
+  }
 }
