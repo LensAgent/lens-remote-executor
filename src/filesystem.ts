@@ -78,33 +78,6 @@ export class WorkspaceFiles {
     return { path: target, replacements: replaceAll ? count : 1, bytes: Buffer.byteLength(updated), previousContent: source }
   }
 
-  // Reads every file under the Workspace root(s) as UTF-8 text, for diffing before/after a
-  // terminal_command_run or git_run Call (neither of which is limited to touching only files it
-  // was told about). Hidden entries and symlinks are excluded, matching walk()'s defaults.
-  // Files are skipped (not read) once maxFiles is reached or a single file exceeds maxFileBytes;
-  // either case sets truncated so the caller can flag the recorded snapshot as incomplete.
-  async snapshotTree(paths: readonly string[], path: string, fullAccess: boolean, maxFiles: number, maxFileBytes: number): Promise<{ readonly files: ReadonlyMap<string, string>; readonly truncated: boolean }> {
-    const files = new Map<string, string>()
-    let truncated = false
-    for await (const file of this.walk(paths, path, false, fullAccess)) {
-      if (files.size >= maxFiles) {
-        truncated = true
-        break
-      }
-      try {
-        const info = await stat(file.absolutePath)
-        if (!info.isFile() || info.size > maxFileBytes) {
-          truncated = true
-          continue
-        }
-        files.set(file.relativePath, await readFile(file.absolutePath, 'utf8'))
-      } catch {
-        truncated = true
-      }
-    }
-    return { files, truncated }
-  }
-
   // Used to revert a write_file/terminal_command_run/git_run Call that created a file that did
   // not exist before. Deleting an already-missing path is not an error: revert should be safe to
   // retry.

@@ -48,11 +48,6 @@ const address = `${host}:${process.env.EXECUTOR_PORT ?? '50051'}`
 const allowedParent = resolve(process.env.EXECUTOR_ALLOWED_PARENT_DIR ?? process.cwd())
 const files = new WorkspaceFiles(allowedParent)
 const access = await ExecutorAccess.load(resolve(process.env.EXECUTOR_PAIR_PATH ?? 'config/pair.json'))
-// Limits for the before/after Workspace tree snapshot taken around terminal_command_run/git_run
-// (see snapshotAndRun below). A command can touch any number of files anywhere it likes, so this
-// is the only way to discover what changed; both limits bound the snapshot's time and memory cost.
-const snapshotMaxFiles = positive(Number(process.env.EXECUTOR_SNAPSHOT_MAX_FILES), 2000)
-const snapshotMaxFileBytes = positive(Number(process.env.EXECUTOR_SNAPSHOT_MAX_FILE_BYTES), 1048576)
 
 if (!loopback(host) && process.env.EXECUTOR_TLS_ENABLED !== 'true') throw new Error('TLS is required when the Executor listens outside loopback.')
 
@@ -179,26 +174,13 @@ async function grep(request: ObjectValue, signal: AbortSignal): Promise<ObjectVa
   return { matches, count: matches.length, truncated }
 }
 
-interface FileChange {
-  readonly relativePath: string
-  readonly existedBefore: boolean
-  readonly contentBefore: string
-  readonly contentAfter: string
-}
-
-interface CommandResult extends Awaited<ReturnType<typeof runProcess>> {
-  readonly changedFiles: readonly FileChange[]
-  readonly changedFilesTruncated: boolean
-}
-
-async function command(request: ObjectValue, signal: AbortSignal, git: boolean): Promise<CommandResult> {
+async function command(request: ObjectValue, signal: AbortSignal, git: boolean): ReturnType<typeof runProcess> {
   const roots = (await files.validateRoots(strings(request.workspace_paths))).paths
   const fullAccess = request.full_access === true
   const cwd = await files.existing(roots, optionalString(request.cwd) ?? '.', fullAccess)
   const args = strings(request.args)
   if (git) await validateGitPaths(roots, cwd, args, fullAccess)
-  const before = await files.snapshotTree(roots, '.', fullAccess, snapshotMaxFiles, snapshotMaxFileBytes)
-  const result = await runProcess(
+  return runProcess(
     git ? 'git' : string(request.command),
     args,
     cwd,
@@ -207,20 +189,6 @@ async function command(request: ObjectValue, signal: AbortSignal, git: boolean):
     signal,
     git ? {} : stringRecord(request.env)
   )
-  const after = await files.snapshotTree(roots, '.', fullAccess, snapshotMaxFiles, snapshotMaxFileBytes)
-  return { ...result, changedFiles: diffSnapshots(before.files, after.files), changedFilesTruncated: before.truncated || after.truncated }
-}
-
-function diffSnapshots(before: ReadonlyMap<string, string>, after: ReadonlyMap<string, string>): readonly FileChange[] {
-  const changes: FileChange[] = []
-  for (const [relativePath, content] of before) {
-    const afterContent = after.get(relativePath)
-    if (afterContent !== content) changes.push({ relativePath, existedBefore: true, contentBefore: content, contentAfter: afterContent ?? '' })
-  }
-  for (const [relativePath, content] of after) {
-    if (!before.has(relativePath)) changes.push({ relativePath, existedBefore: false, contentBefore: '', contentAfter: content })
-  }
-  return changes
 }
 
 async function validateGitPaths(roots: readonly string[], cwd: string, args: readonly string[], fullAccess: boolean): Promise<void> {
@@ -263,7 +231,7 @@ async function internetSearch(query: string, limit: number, signal: AbortSignal)
   }
 }
 
-function processResponse(result: CommandResult): ObjectValue {
+function processResponse(result: Awaited<ReturnType<typeof runProcess>>): ObjectValue {
   if (result.startError !== null) throw new Error(result.startError)
   return {
     exit_code: result.exitCode,
@@ -272,9 +240,7 @@ function processResponse(result: CommandResult): ObjectValue {
     stderr: result.stderr,
     duration_ms: Math.round(result.durationMs),
     stdout_truncated: result.stdoutTruncated,
-    stderr_truncated: result.stderrTruncated,
-    changed_files: result.changedFiles.map((change) => ({ relative_path: change.relativePath, existed_before: change.existedBefore, content_before: change.contentBefore, content_after: change.contentAfter })),
-    changed_files_truncated: result.changedFilesTruncated
+    stderr_truncated: result.stderrTruncated
   }
 }
 

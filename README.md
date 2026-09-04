@@ -49,7 +49,7 @@ EXECUTOR_ALLOWED_PARENT_DIR=/srv/workspaces node dist/main.js
 
 - `ReadFile`/`WriteFile`/`EditFile`/`DeleteFile`/`Glob`/`Grep`/`BrowseProject` 通过 `src/filesystem.ts` 的 `WorkspaceFiles` 做路径校验：目标路径必须落在调用方声明的 Workspace 根目录之内（除非请求显式传入 `full_access=true`，此时跳过 Workspace 边界检查，但仍限制在 `EXECUTOR_ALLOWED_PARENT_DIR` 之内）。
 - `RunCommand`/`GitRun` **不提供 OS 级沙箱**：命令本身可以是任意可执行文件（包括 `bash`/`pwsh`/`sh` 等解释器），一旦启动，其行为完全由该命令自身决定，不受 Workspace 边界约束——校验只发生在命令的起始 `cwd` 上。生产部署必须把这当作等同于该 OS 账户完整文件系统权限的信任边界，不能把 Workspace 校验当作强隔离。
-- `RunCommand`/`GitRun` 会在命令执行前后对 Workspace 根目录做一次文件树快照比对（受 `EXECUTOR_SNAPSHOT_MAX_FILES`/`EXECUTOR_SNAPSHOT_MAX_FILE_BYTES` 限制），把发现的文件变更（新增/修改/删除）通过响应返回给调用方，用于 `lens-core` 侧的 revert 能力；本服务自身不保留这些快照。
+- `WriteFile`/`EditFile` 的响应里带有目标路径修改前的内容（`previous_existed`/`previous_content`），供 `lens-core` 侧的 `revert_call` Capability 使用；本服务自身不保留这些历史。`RunCommand`/`GitRun` 不记录这类信息——它们能触达的文件范围不确定，`lens-core` 不为其提供 revert。
 
 ## Access
 
