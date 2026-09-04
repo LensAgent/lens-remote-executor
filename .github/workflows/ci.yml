@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - dev
+      - main
+  push:
+    branches:
+      - dev
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  secret-scan:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Secret scan
+        run: node scripts/secret-scan.mjs
+
+  build:
+    name: Node 24 / ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: Linux x64
+            node_platform: linux
+            node_arch: x64
+          - os: windows-latest
+            label: Windows hosted x64
+            node_platform: win32
+            node_arch: x64
+          - os: macos-13
+            label: macOS darwin-x64
+            node_platform: darwin
+            node_arch: x64
+          - os: macos-14
+            label: macOS darwin-arm64
+            node_platform: darwin
+            node_arch: arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.16.0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Verify runner target
+        env:
+          EXPECTED_NODE_PLATFORM: ${{ matrix.node_platform }}
+          EXPECTED_NODE_ARCH: ${{ matrix.node_arch }}
+        run: >-
+          node -e "if (process.platform !== process.env.EXPECTED_NODE_PLATFORM || process.arch !== process.env.EXPECTED_NODE_ARCH) {
+          console.error('Unexpected runner: ' + process.platform + '/' + process.arch);
+          process.exit(1);
+          }"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Type-check source
+        run: pnpm run typecheck
+
+      - name: Lint
+        run: pnpm run lint
+
+      - name: Build
+        run: pnpm run build
