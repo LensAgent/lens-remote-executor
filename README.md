@@ -15,7 +15,7 @@
 
 ## 开发与运行
 
-要求 Node.js 24 或更高版本。v1 声明支持 Windows、Linux 和 macOS；当前验收目标为 Windows 11 x64、Linux x64、macOS `darwin-x64` 和 `darwin-arm64`。
+要求 Node.js 24 或更高版本，以及 PATH 上可用的 `git`（≥ 2.29 可启用 SHA-256 对象格式，更低版本自动回退到默认格式）。`git` 是运行前置条件，不只是 `GitRun` 的依赖：`WriteFile`/`EditFile` 的文件历史存在一个由本服务独占的 Git 对象库中，无法记录历史的写入会直接失败，而不是静默产生一个不可 revert 的改动。v1 声明支持 Windows、Linux 和 macOS；当前验收目标为 Windows 11 x64、Linux x64、macOS `darwin-x64` 和 `darwin-arm64`。
 
 ```bash
 node scripts/secret-scan.mjs   # 零依赖，扫描整仓
@@ -28,6 +28,10 @@ EXECUTOR_ALLOWED_PARENT_DIR="$HOME" EXECUTOR_AUTO_VERIFY=true pnpm run dev
 ```
 
 `EXECUTOR_ALLOWED_PARENT_DIR` 限定可浏览/创建 Workspace 的根目录，未设置时默认为进程自身的 `cwd()`。使用 `$HOME` 而不是仓库目录，是因为 WebUI 的 "New Project" 文件夹浏览器直接把该目录作为默认起始位置——设为仓库目录会让浏览器只能看到这一个 checkout，设为 `$HOME` 才能匹配原生 Finder/Explorer"默认从主目录开始"的习惯。`EXECUTOR_AUTO_VERIFY=true` 仅用于受控本地开发，跳过 `config/pair.json` 的人工审批；生产部署应省略该变量并手动审批调用方。
+
+`EXECUTOR_STATE_DIR` 指定文件历史的存放位置，未设置时默认为进程 `cwd()` 下的 `executor-state/`。每个 Workspace 一个裸 Git 仓库（`workspaces/<workspace-id>/history.git`）加一个单调 `sequence` 文件，目录根下另有 `executor.lock`（单写者 pid）和 `state.json`（该存储的稳定身份）；该目录位于 Workspace 之外，本服务从不接触用户自己的 `.git`。
+
+**这个目录不是缓存。** 它保存文件历史的唯一副本：删除它等于放弃所有可 revert 的历史（Workspace 里的文件本身不受影响）。因此它对工作树的正确性不是必需的，但如果 revert 能力有价值就应当纳入备份。存储被替换后可以从 `Health` 的 `state_id` 变化识别，此时 revert 会报 `no_history` 而不是含糊的 `missing_record`。
 
 `lens-core` 侧 `config/lens.jsonc` 的 `executor.address` 必须与本服务实际监听地址一致（默认 `127.0.0.1:50051`，对应 `EXECUTOR_PORT`）。`EXECUTOR_PROTO_PATH` 可覆盖 `proto/executor.proto` 的解析路径，未设置时默认使用随本仓库分发的 `proto/executor.proto`（相对 `src/main.ts`/`dist/main.js` 自身位置解析，不依赖进程 `cwd()`）。
 
@@ -45,11 +49,18 @@ EXECUTOR_ALLOWED_PARENT_DIR=/srv/workspaces node dist/main.js
 
 ## Capability 与校验边界
 
-本服务通过 gRPC 暴露以下能力：`Health`、`ReadFile`、`WriteFile`、`EditFile`、`DeleteFile`、`Glob`、`Grep`、`BrowseProject`、`RunCommand`、`GitRun`、`InternetSearch`、`ListAllowedParent`、`ValidateWorkspacePaths`、`OpenInFileManager`、`ChooseWorkspaceFolder`（完整契约见 [`proto/executor.proto`](./proto/executor.proto)）。
+本服务通过 gRPC 暴露以下能力：`Health`、`ReadFile`、`WriteFile`、`EditFile`、`RevertCall`、`DescribeCallHistory`、`DeleteCallHistory`、`Glob`、`Grep`、`BrowseProject`、`RunCommand`、`GitRun`、`InternetSearch`、`ListAllowedParent`、`ValidateWorkspacePaths`、`OpenInFileManager`、`ChooseWorkspaceFolder`（完整契约见 [`proto/executor.proto`](./proto/executor.proto)）。
 
-- `ReadFile`/`WriteFile`/`EditFile`/`DeleteFile`/`Glob`/`Grep`/`BrowseProject` 通过 `src/filesystem.ts` 的 `WorkspaceFiles` 做路径校验：目标路径必须落在调用方声明的 Workspace 根目录之内（除非请求显式传入 `full_access=true`，此时跳过 Workspace 边界检查，但仍限制在 `EXECUTOR_ALLOWED_PARENT_DIR` 之内）。
+- `ReadFile`/`WriteFile`/`EditFile`/`RevertCall`/`DescribeCallHistory`/`Glob`/`Grep`/`BrowseProject` 通过 `src/filesystem.ts` 的 `WorkspaceFiles` 做路径校验：目标路径必须落在调用方声明的 Workspace 根目录之内（除非请求显式传入 `full_access=true`，此时跳过 Workspace 边界检查，但仍限制在 `EXECUTOR_ALLOWED_PARENT_DIR` 之内）。
 - `RunCommand`/`GitRun` **不提供 OS 级沙箱**：命令本身可以是任意可执行文件（包括 `bash`/`pwsh`/`sh` 等解释器），一旦启动，其行为完全由该命令自身决定，不受 Workspace 边界约束——校验只发生在命令的起始 `cwd` 上。生产部署必须把这当作等同于该 OS 账户完整文件系统权限的信任边界，不能把 Workspace 校验当作强隔离。
-- `WriteFile`/`EditFile` 的响应里带有目标路径修改前的内容（`previous_existed`/`previous_content`），供 `lens-core` 侧的 `revert_call` Capability 使用；本服务自身不保留这些历史。`RunCommand`/`GitRun` 不记录这类信息——它们能触达的文件范围不确定，`lens-core` 不为其提供 revert。
+- `WriteFile`/`EditFile` 必须带 `workspace_id` 和 `call_id`：本服务在写盘**之前**把修改前后的精确字节记进自己的文件历史（`src/history.ts`），写盘后再确认该记录。修改前后的内容不回传给 `lens-core`，`lens-core` 也不保存文件字节或对象 id。中途崩溃会留下一条 `PREPARED` 记录；因为两侧对象 id 都已记下，事后哈希磁盘内容即可判定写入是否落盘（`COMMITTED`/`ABORTED`），两者都不匹配则记为 `UNKNOWN` 且默认不可 revert，本服务不会自动重试。
+- `RevertCall` 按本服务自己的 per-Workspace `sequence` 逆序还原，先对涉及的每个路径做完整 preflight：磁盘上的内容必须仍然是该 Call 写下的那份。任何一处不符就返回 `conflicts` 且**什么都不写**，除非显式传 `force=true`。因此"文件在这之后被别人改过"或"调用方漏掉了链条中间的某个 Call"都会得到拒绝，而不是被覆盖。revert 自身也作为一次变更被记录，所以 revert 可以被 revert。冲突原因有 `content_changed`、`unresolved`、`missing_record`、`outside_workspace` 四种；`force` 只豁免前两种，**永不豁免 `outside_workspace`**——那是 Workspace 边界，不是内容分歧。
+- `DescribeCallHistory` 回答"现在执行 `RevertCall` 会发生什么"，跑的是同一套模拟但不写任何东西（`PREPARED` 的判定只计算不落盘），因此可以被反复轮询。它的结论是快照：任何后续写入都能让它失效，`RevertCall` 因此总会自己重新模拟。
+- `DeleteCallHistory` 删掉这些 Call 的 ref 并跑一次 `git gc --prune=now`。历史只在调用方显式要求时回收，本服务不自己按时间或体积过期。
+- `WriteFile`/`EditFile` 按 `(workspace_id, call_id, 请求摘要)` 幂等：响应丢失后重发同一个 Call 会直接返回当时记录的响应，不会再写一次文件——`edit_file` 的重试因此不会以 "old_string was not found" 失败。第一次尝试仍在执行时到达的重复请求会被折叠到同一次执行上。同一个 `call_id` 配上不同的参数会被拒绝，也不会与并发的另一份参数互相返回对方的答案。
+- 写入目标是 realpath 解析后的真实路径：通过 symlink 或目录别名写入会落在真实文件上、不会把链接替换成普通文件，同一个文件的不同拼写也只对应一条历史。同一文件的整段读—记录—写由一把按真实路径的锁串行化，`RevertCall` 也在取 Workspace 锁之前锁住它要写的全部文件，因此并发写与 revert 不会交错，也不会记录出互相矛盾的历史链。
+- 正式 ref 只通过 compare-and-swap 移动（先写 `refs/lens/staging/`，再用一次原子的 `update-ref` 批次），所以即使进程锁失效或有人在仓库外动过手，也不会发生丢失更新。
+- `RunCommand`/`GitRun` 不记录这类信息——它们能触达的文件范围不确定，`lens-core` 不为其提供 revert。允许 `git` 作为依赖并不改变这一点：要知道任意命令碰过哪些文件仍然需要工作树扫描或更强的 OS 级追踪。
 
 ## Access
 

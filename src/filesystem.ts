@@ -1,4 +1,5 @@
-import { mkdir, open, readFile, readdir, realpath, stat, unlink, writeFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { mkdir, open, readFile, readdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 
 export interface FileEntry {
@@ -9,6 +10,15 @@ export interface FileEntry {
 export interface WalkedFile {
   readonly absolutePath: string
   readonly relativePath: string
+}
+
+export interface PlannedChange {
+  readonly path: string
+  readonly root: string
+  // null when the file does not exist yet.
+  readonly before: Buffer | null
+  readonly after: Buffer
+  readonly replacements: number
 }
 
 export class WorkspaceFiles {
@@ -58,38 +68,61 @@ export class WorkspaceFiles {
     }
   }
 
-  async write(paths: readonly string[], path: string, content: string, fullAccess: boolean): Promise<{ readonly path: string; readonly bytes: number; readonly previousExisted: boolean; readonly previousContent: string }> {
+  // Returns the change to be made instead of making it: the caller records the exact before/after
+  // bytes in the file history first, because after the write the before bytes are unrecoverable.
+  // `before` is the raw bytes, not a UTF-8 decode, so content that is not valid UTF-8 can still be
+  // restored exactly even though the edit itself has to work on a lossy decode.
+  async planWrite(paths: readonly string[], path: string, content: string, fullAccess: boolean): Promise<PlannedChange> {
     const target = await this.target(paths, path, fullAccess)
     await mkdir(dirname(target), { recursive: true })
-    const confirmed = await this.target(paths, path, fullAccess)
-    const previous = await readIfExists(confirmed)
-    await writeFile(confirmed, content, 'utf8')
-    return { path: confirmed, bytes: Buffer.byteLength(content), previousExisted: previous.existed, previousContent: previous.content }
+    const confirmed = await this.canonical(paths, path, fullAccess)
+    return {
+      path: confirmed,
+      root: await this.root(paths, confirmed, fullAccess),
+      before: await readIfExists(confirmed),
+      after: Buffer.from(content, 'utf8'),
+      replacements: 0
+    }
   }
 
-  async edit(paths: readonly string[], path: string, oldText: string, newText: string, replaceAll: boolean, fullAccess: boolean): Promise<{ readonly path: string; readonly replacements: number; readonly bytes: number; readonly previousContent: string }> {
+  async planEdit(paths: readonly string[], path: string, oldText: string, newText: string, replaceAll: boolean, fullAccess: boolean): Promise<PlannedChange> {
     const target = await this.existing(paths, path, fullAccess)
-    const source = await readFile(target, 'utf8')
+    const before = await readFile(target)
+    const source = before.toString('utf8')
     const count = source.split(oldText).length - 1
     if (count === 0) throw new Error('old_string was not found.')
     if (!replaceAll && count !== 1) throw new Error('old_string is not unique.')
     const updated = replaceAll ? source.replaceAll(oldText, newText) : source.replace(oldText, newText)
-    await writeFile(await this.existing(paths, path, fullAccess), updated, 'utf8')
-    return { path: target, replacements: replaceAll ? count : 1, bytes: Buffer.byteLength(updated), previousContent: source }
+    return {
+      path: target,
+      root: await this.root(paths, target, fullAccess),
+      before,
+      after: Buffer.from(updated, 'utf8'),
+      replacements: replaceAll ? count : 1
+    }
   }
 
-  // Used to revert a write_file/terminal_command_run/git_run Call that created a file that did
-  // not exist before. Deleting an already-missing path is not an error: revert should be safe to
-  // retry.
-  async delete(paths: readonly string[], path: string, fullAccess: boolean): Promise<{ readonly path: string; readonly existed: boolean }> {
-    const target = await this.target(paths, path, fullAccess)
+  // The canonical absolute path a change will land on: resolved through symlinks when the target
+  // already exists, so two spellings of one file agree on it. Two reasons this matters. It is the key
+  // the Executor serializes writes on -- Core's Resource Claims compare path strings synchronously and
+  // cannot resolve symlinks, junctions or aliases, so only this side knows which spellings are the
+  // same file. And writes are atomic rename-into-place, which would otherwise replace a symlink with a
+  // regular file instead of writing through it.
+  async canonical(paths: readonly string[], path: string, fullAccess: boolean): Promise<string> {
     try {
-      await unlink(target)
-      return { path: target, existed: true }
-    } catch (error) {
-      if (missing(error)) return { path: target, existed: false }
-      throw error
+      return await this.existing(paths, path, fullAccess)
+    } catch {
+      // Missing, or a broken link: fall back to the unresolved target, which re-checks containment.
+      return await this.target(paths, path, fullAccess)
     }
+  }
+
+  // Which Workspace root a validated path resolved under. Multi-root Workspaces make a bare
+  // relative path ambiguous, so the history record keeps both. Empty when full_access put the path
+  // outside every root.
+  async root(paths: readonly string[], target: string, fullAccess: boolean): Promise<string> {
+    const roots = fullAccess ? await rootsForFullAccess(paths) : (await this.validateRoots(paths)).paths
+    return roots.find((candidate) => inside(candidate, target)) ?? ''
   }
 
   async browse(paths: readonly string[], path: string, fullAccess: boolean): Promise<{ readonly path: string; readonly entries: readonly FileEntry[] }> {
@@ -129,6 +162,22 @@ export class WorkspaceFiles {
     const resolvedParent = await realpath(await nearestExisting(dirname(candidate)))
     if (!fullAccess && !roots.some((root) => inside(root, resolvedParent))) throw new Error('Path escapes the Workspace.')
     return candidate
+  }
+}
+
+// Workspace files are written through this so a crash cannot leave a half-written file: the failure
+// mode is "the write did not happen", not "the file is corrupt". On Windows a rename over a file
+// held open by another process fails, which lands in that same safe case. Callers must have
+// validated the path through WorkspaceFiles first; this function does no containment checking.
+export async function writeAtomic(path: string, bytes: Buffer): Promise<void> {
+  await mkdir(dirname(path), { recursive: true })
+  const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`
+  try {
+    await writeFile(temporary, bytes)
+    await rename(temporary, path)
+  } catch (error) {
+    await unlink(temporary).catch(() => undefined)
+    throw error
   }
 }
 
@@ -188,11 +237,11 @@ function missing(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT'
 }
 
-async function readIfExists(path: string): Promise<{ readonly existed: boolean; readonly content: string }> {
+async function readIfExists(path: string): Promise<Buffer | null> {
   try {
-    return { existed: true, content: await readFile(path, 'utf8') }
+    return await readFile(path)
   } catch (error) {
-    if (missing(error)) return { existed: false, content: '' }
+    if (missing(error)) return null
     throw error
   }
 }

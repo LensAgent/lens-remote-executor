@@ -7,7 +7,9 @@ service Executor {
   rpc ReadFile(ReadFileRequest) returns (ReadFileResponse);
   rpc WriteFile(WriteFileRequest) returns (WriteFileResponse);
   rpc EditFile(EditFileRequest) returns (EditFileResponse);
-  rpc DeleteFile(DeleteFileRequest) returns (DeleteFileResponse);
+  rpc RevertCall(RevertCallRequest) returns (RevertCallResponse);
+  rpc DescribeCallHistory(DescribeCallHistoryRequest) returns (DescribeCallHistoryResponse);
+  rpc DeleteCallHistory(DeleteCallHistoryRequest) returns (DeleteCallHistoryResponse);
   rpc Glob(GlobRequest) returns (GlobResponse);
   rpc Grep(GrepRequest) returns (GrepResponse);
   rpc BrowseProject(BrowseProjectRequest) returns (BrowseProjectResponse);
@@ -24,6 +26,11 @@ message HealthRequest {}
 message HealthResponse {
   string status = 1;
   string allowed_parent_dir = 2;
+  // Where the file history lives and a stable id for that store. A new state_id from the same
+  // Executor means the store was replaced and every earlier Call is now unrevertable.
+  string state_dir = 3;
+  string state_id = 4;
+  string state_created_at = 5;
 }
 
 message ReadFileRequest {
@@ -41,12 +48,14 @@ message WriteFileRequest {
   string path = 2;
   string content = 3;
   bool full_access = 4;
+  // Identify the change in the Executor's file history. Both are required: the Executor records
+  // the exact before/after bytes under (workspace_id, call_id) so RevertCall can restore them.
+  string workspace_id = 5;
+  string call_id = 6;
 }
 message WriteFileResponse {
   string relative_path = 1;
   int64 bytes = 2;
-  bool previous_existed = 3;
-  string previous_content = 4;
 }
 
 message EditFileRequest {
@@ -56,22 +65,87 @@ message EditFileRequest {
   string new_string = 4;
   bool replace_all = 5;
   bool full_access = 6;
+  string workspace_id = 7;
+  string call_id = 8;
 }
 message EditFileResponse {
   string relative_path = 1;
   int32 replacements = 2;
   int64 bytes = 3;
-  string previous_content = 4;
 }
 
-message DeleteFileRequest {
+// Restores the files recorded for one or more previous WriteFile/EditFile Calls. The Executor
+// orders them by its own per-Workspace sequence and verifies, for every path, that the content on
+// disk is still what the Call left behind. Any mismatch is reported in `conflicts` and nothing is
+// written unless `force` is set.
+message RevertCallRequest {
   repeated string workspace_paths = 1;
-  string path = 2;
-  bool full_access = 3;
+  string workspace_id = 2;
+  repeated string call_ids = 3;
+  bool force = 4;
+  bool full_access = 5;
+  // The reverting Call itself, recorded as a new change so a revert can be reverted.
+  string call_id = 6;
 }
-message DeleteFileResponse {
-  string relative_path = 1;
-  bool existed = 2;
+message RevertCallResponse {
+  repeated RevertedCall calls = 1;
+  repeated RevertConflict conflicts = 2;
+}
+message RevertedCall {
+  string call_id = 1;
+  repeated RevertedFile files = 2;
+}
+message RevertedFile {
+  string path = 1;
+  // restored | deleted
+  string action = 2;
+}
+message RevertConflict {
+  string call_id = 1;
+  string path = 2;
+  // content_changed: the file no longer holds what the Call wrote.
+  // unresolved: the record's outcome could not be determined.
+  // missing_record: this Workspace has history, but not for that Call id.
+  // no_history: this Workspace has no history store at all.
+  // outside_workspace: the recorded path is no longer inside the Workspace roots. `force` never
+  //   waives this one -- it is a containment boundary, not a content disagreement.
+  string reason = 3;
+}
+
+// Answers what RevertCall would do right now, without doing it. Runs the identical simulation, so a
+// clean preview and a failing revert cannot disagree about the same input. Read-only: the answer is
+// a snapshot another writer can invalidate, so RevertCall re-simulates rather than trusting it.
+message DescribeCallHistoryRequest {
+  repeated string workspace_paths = 1;
+  string workspace_id = 2;
+  repeated string call_ids = 3;
+  bool full_access = 4;
+}
+message DescribeCallHistoryResponse {
+  bool revertable = 1;
+  repeated DescribedCall calls = 2;
+  repeated RevertConflict conflicts = 3;
+  // The net effect on each path if the revert ran now.
+  repeated RevertedFile files = 4;
+}
+message DescribedCall {
+  string call_id = 1;
+  bool found = 2;
+  // PREPARED | COMMITTED | ABORTED | UNKNOWN, empty when found is false.
+  string status = 3;
+  int64 sequence = 4;
+  repeated string paths = 5;
+}
+
+// Drops the recorded history for these Calls, making them permanently unrevertable, and frees the
+// objects. Driven by Core's controlled cleanup: the Executor never expires history on its own.
+message DeleteCallHistoryRequest {
+  string workspace_id = 1;
+  repeated string call_ids = 2;
+}
+message DeleteCallHistoryResponse {
+  int32 deleted = 1;
+  int32 missing = 2;
 }
 
 message GlobRequest {

@@ -5,7 +5,8 @@ import { dirname, isAbsolute, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as grpc from '@grpc/grpc-js'
 import * as protoLoader from '@grpc/proto-loader'
-import { WorkspaceFiles } from './filesystem.js'
+import { WorkspaceFiles, writeAtomic, type PlannedChange } from './filesystem.js'
+import { FileHistory, type ReplyValue } from './history.js'
 import { runProcess, processEnvironment } from './execution/process.js'
 
 type ObjectValue = Readonly<Record<string, unknown>>
@@ -47,27 +48,98 @@ const host = process.env.EXECUTOR_HOST ?? '127.0.0.1'
 const address = `${host}:${process.env.EXECUTOR_PORT ?? '50051'}`
 const allowedParent = resolve(process.env.EXECUTOR_ALLOWED_PARENT_DIR ?? process.cwd())
 const files = new WorkspaceFiles(allowedParent)
+// The Executor owns the file history, so it owns persistent state. Requires `git` on PATH: a
+// write_file/edit_file whose change cannot be recorded fails instead of silently producing an
+// unrevertable change.
+const stateDir = resolve(process.env.EXECUTOR_STATE_DIR ?? 'executor-state')
+const history = new FileHistory(stateDir)
+await history.lock()
+const historyIdentity = await history.identity()
+if (process.env.EXECUTOR_STATE_DIR === undefined) {
+  // The default is relative to cwd, so starting the Executor from a different directory silently
+  // produces an empty history and makes every earlier Call unrevertable. Say so rather than let it
+  // look like the history was lost.
+  process.stdout.write(`lens-executor file history at ${stateDir} (set EXECUTOR_STATE_DIR to pin it; the default follows the working directory)\n`)
+}
 const access = await ExecutorAccess.load(resolve(process.env.EXECUTOR_PAIR_PATH ?? 'config/pair.json'))
 
 if (!loopback(host) && process.env.EXECUTOR_TLS_ENABLED !== 'true') throw new Error('TLS is required when the Executor listens outside loopback.')
 
-const server = new grpc.Server()
+// Set explicitly instead of inheriting @grpc/grpc-js's 4 MiB receive default: that default is what
+// bounds write_file content, and it should be a decision rather than a library constant. Keep this
+// in step with the same constant in lens-core's src/adapters/executor.ts.
+const maxMessageBytes = 16 * 1024 * 1024
+const server = new grpc.Server({
+  'grpc.max_receive_message_length': maxMessageBytes,
+  'grpc.max_send_message_length': maxMessageBytes
+})
 server.addService(loaded.lens.executor.v1.Executor.service, {
-  health: unary(() => ({ status: 'ok', allowed_parent_dir: allowedParent })),
+  health: unary(() => ({
+    status: 'ok',
+    allowed_parent_dir: allowedParent,
+    // Reported so an operator or Core can tell that the file history store was replaced: a new
+    // state_id with the same address means every earlier Call became unrevertable.
+    state_dir: historyIdentity.directory,
+    state_id: historyIdentity.id,
+    state_created_at: historyIdentity.createdAt
+  })),
   readFile: unary(async (request) => ({
     ...await files.read(strings(request.workspace_paths), string(request.path), request.full_access === true)
   })),
   writeFile: unary(async (request) => {
-    const result = await files.write(strings(request.workspace_paths), string(request.path), text(request.content), request.full_access === true)
-    return { relative_path: result.path, bytes: result.bytes, previous_existed: result.previousExisted, previous_content: result.previousContent }
+    const digest = requestDigest(['writeFile', strings(request.workspace_paths), string(request.path), text(request.content), request.full_access === true])
+    return history.once(string(request.workspace_id), string(request.call_id), digest, async () => {
+      const replayed = await history.replay(string(request.workspace_id), string(request.call_id), digest)
+      if (replayed !== null) return replayed
+      // Resolved before the lock is taken so the key is the real file, not the spelling in the request.
+      const target = await files.canonical(strings(request.workspace_paths), string(request.path), request.full_access === true)
+      return history.serialize(target, async () => {
+        const planned = await files.planWrite(strings(request.workspace_paths), string(request.path), text(request.content), request.full_access === true)
+        return apply(request, planned, digest, { relative_path: planned.path, bytes: planned.after.byteLength })
+      })
+    })
   }),
   editFile: unary(async (request) => {
-    const result = await files.edit(strings(request.workspace_paths), string(request.path), string(request.old_string), text(request.new_string), request.replace_all === true, request.full_access === true)
-    return { relative_path: result.path, replacements: result.replacements, bytes: result.bytes, previous_content: result.previousContent }
+    const digest = requestDigest(['editFile', strings(request.workspace_paths), string(request.path), string(request.old_string), text(request.new_string), request.replace_all === true, request.full_access === true])
+    return history.once(string(request.workspace_id), string(request.call_id), digest, async () => {
+      const replayed = await history.replay(string(request.workspace_id), string(request.call_id), digest)
+      if (replayed !== null) return replayed
+      const target = await files.canonical(strings(request.workspace_paths), string(request.path), request.full_access === true)
+      return history.serialize(target, async () => {
+        const planned = await files.planEdit(strings(request.workspace_paths), string(request.path), string(request.old_string), text(request.new_string), request.replace_all === true, request.full_access === true)
+        return apply(request, planned, digest, { relative_path: planned.path, replacements: planned.replacements, bytes: planned.after.byteLength })
+      })
+    })
   }),
-  deleteFile: unary(async (request) => {
-    const result = await files.delete(strings(request.workspace_paths), string(request.path), request.full_access === true)
-    return { relative_path: result.path, existed: result.existed }
+  describeCallHistory: unary(async (request) => {
+    const roots = strings(request.workspace_paths)
+    const fullAccess = request.full_access === true
+    const outcome = await history.describe(string(request.workspace_id), strings(request.call_ids), (path) => files.target(roots, path, fullAccess))
+    return {
+      revertable: outcome.revertable,
+      calls: outcome.calls.map((entry) => ({ call_id: entry.callId, found: entry.found, status: entry.status, sequence: entry.sequence, paths: entry.paths })),
+      conflicts: outcome.conflicts.map((entry) => ({ call_id: entry.callId, path: entry.path, reason: entry.reason })),
+      files: outcome.files.map((entry) => ({ path: entry.path, action: entry.action }))
+    }
+  }),
+  deleteCallHistory: unary(async (request) => {
+    const result = await history.delete(string(request.workspace_id), strings(request.call_ids))
+    return { deleted: result.deleted, missing: result.missing }
+  }),
+  revertCall: unary(async (request) => {
+    const roots = strings(request.workspace_paths)
+    const fullAccess = request.full_access === true
+    const outcome = await history.revert(
+      string(request.workspace_id),
+      strings(request.call_ids),
+      string(request.call_id),
+      request.force === true,
+      (path) => files.target(roots, path, fullAccess)
+    )
+    return {
+      calls: outcome.calls.map((entry) => ({ call_id: entry.callId, files: entry.files.map((file) => ({ path: file.path, action: file.action })) })),
+      conflicts: outcome.conflicts.map((entry) => ({ call_id: entry.callId, path: entry.path, reason: entry.reason }))
+    }
   }),
   glob: unary(async (request, signal) => glob(request, signal)),
   grep: unary(async (request, signal) => grep(request, signal)),
@@ -128,6 +200,38 @@ function unary(handler: (request: ObjectValue, signal: AbortSignal) => Promise<O
       (error: unknown) => callback(asServiceError(error, grpc.status.INVALID_ARGUMENT), null)
     )
   }
+}
+
+// Record before writing, then confirm: a crash between the two leaves a PREPARED record, and
+// because both object ids are known the outcome stays decidable by hashing the file later (see
+// FileHistory.resolvePending). Recording after the write would lose the pre-change bytes for good.
+//
+// The reply is stored with the record so a retry that lost the response replays it (FileHistory.replay,
+// which callers must consult *before* planning: planEdit on a retry would fail with "old_string was
+// not found" because the first attempt already applied it).
+async function apply(request: ObjectValue, planned: PlannedChange, digest: string, reply: ReplyValue): Promise<ReplyValue> {
+  const record = await history.prepare(string(request.workspace_id), string(request.call_id), [{
+    absolutePath: planned.path,
+    rootPath: planned.root,
+    before: planned.before,
+    after: planned.after
+  }], { digest, reply })
+  try {
+    await writeAtomic(planned.path, planned.after)
+  } catch (error) {
+    await history.markAborted(record)
+    throw error
+  }
+  await history.markCommitted(record)
+  return reply
+}
+
+// Identifies the request that produced a change record. A retry of the same Call must produce the
+// same digest, and a different Call with the same id must not: Core's Call arguments are immutable,
+// so a mismatch is a bug or a forged request rather than a legitimate retry. A fixed field order
+// makes JSON.stringify canonical enough here -- every element is a string, boolean or string array.
+function requestDigest(fields: readonly (string | boolean | readonly string[])[]): string {
+  return createHash('sha256').update(JSON.stringify(fields), 'utf8').digest('hex')
 }
 
 async function glob(request: ObjectValue, signal: AbortSignal): Promise<ObjectValue> {

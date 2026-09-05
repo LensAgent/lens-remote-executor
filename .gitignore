@@ -61,3 +61,6 @@ Thumbs.db
 .idea/
 .vscode/*
 !.vscode/extensions.json
+
+# Executor-owned file history (Git object store + per-Workspace sequence)
+executor-state/
