@@ -92,8 +92,24 @@ export function runProcess(
 }
 
 export function processEnvironment(explicit: Readonly<Record<string, string>> = {}): NodeJS.ProcessEnv {
-  const bootstrap = new Set(['COMSPEC', 'LANG', 'LANGUAGE', 'LC_ALL', 'LC_CTYPE', 'PATH', 'PATHEXT', 'SYSTEMROOT', 'TEMP', 'TMP', 'TMPDIR', 'TZ', 'WINDIR'])
-  const allowed = new Set([...bootstrap, 'APPDATA', 'CI', 'HOME', 'HOMEDRIVE', 'HOMEPATH', 'LOCALAPPDATA', 'NODE_ENV', 'NO_PROXY', 'USER', 'USERPROFILE', 'USERNAME', 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME'])
+  // Proxy settings are inherited, not just permitted. On a network whose egress runs through a
+  // proxy, a command without them reaches nothing -- and the caller cannot supply what it does not
+  // know. They describe how to reach the network, like PATH describes how to find a binary, so they
+  // belong with the bootstrap set rather than the credentials the allowlist exists to keep out.
+  //
+  // A proxy URL can embed credentials. That is the one case where this leaks something to a
+  // subprocess, and it is the deployment's choice: the value is already in the Executor's own
+  // environment, readable by anything running as the same user.
+  const proxy = ['ALL_PROXY', 'FTP_PROXY', 'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY']
+  const bootstrap = new Set([
+    'COMSPEC', 'LANG', 'LANGUAGE', 'LC_ALL', 'LC_CTYPE', 'PATH', 'PATHEXT', 'SYSTEMROOT',
+    'TEMP', 'TMP', 'TMPDIR', 'TZ', 'WINDIR',
+    ...proxy,
+    // Both spellings are honoured by curl, git and the Go and Python toolchains, and a process
+    // reading only the lowercase form would otherwise miss an inherited setting.
+    ...proxy.map((name) => name.toLowerCase())
+  ])
+  const allowed = new Set([...bootstrap, 'APPDATA', 'CI', 'HOME', 'HOMEDRIVE', 'HOMEPATH', 'LOCALAPPDATA', 'NODE_ENV', 'USER', 'USERPROFILE', 'USERNAME', 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME'])
   const normalize = (name: string): string => process.platform === 'win32' ? name.toUpperCase() : name
   const selected = new Map<string, readonly [string, string]>()
   for (const [name, value] of Object.entries(process.env)) {
