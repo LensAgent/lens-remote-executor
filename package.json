@@ -2,12 +2,23 @@
   "name": "@lensagent/executor",
   "version": "0.1.0",
   "description": "Lens Harness Executor: the validation boundary for file, terminal, Git and search Capabilities.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/LensAgent/lens-remote-executor.git"
+  },
   "type": "module",
   "engines": {
     "node": ">=24.0.0"
   },
   "bin": {
-    "lens-executor": "./dist/main.js"
+    "lens-executor": "dist/main.js"
+  },
+  "lens": {
+    "component": "lens-executor",
+    "protocols": {
+      "core-executor-rpc": 3
+    }
   },
   "files": [
     "dist",
@@ -19,6 +30,7 @@
   },
   "scripts": {
     "build": "node --input-type=module -e \"import{rmSync}from'node:fs';rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json",
+    "prepack": "pnpm run build",
     "dev": "tsx src/main.ts",
     "start": "node dist/main.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
