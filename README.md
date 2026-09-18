@@ -71,6 +71,21 @@ EXECUTOR_ALLOWED_PARENT_DIR=/srv/workspaces node dist/main.js
 
 该机制是本地设备白名单，不是强身份认证；用户负责网络和传输安全。
 
+## 组件标识与优雅停止
+
+`Identity` 和 `Shutdown` 两个 RPC **不经过上述客户端白名单**，供外部进程管理程序使用：
+
+```text
+Identity  -> { component, software_version, protocols, pid, status }
+Shutdown  -> { status: "stopping", ... }，随后进程退出
+```
+
+它们没有放进 `Health`，而是独立的 RPC。原因有两点：`Health` 需要已验证客户端，而"识别这个进程是什么"正是管理程序在成为已验证客户端**之前**要做的事，并且必须在 Executor 不健康时（pair 文件本身损坏就是主要场景）仍然可用；同时 `Health` 会返回 `allowed_parent_dir` 和 `state_dir` 两个文件系统路径，把它公开会造成信息泄露。因此 `Identity`/`Shutdown` 只返回不含路径、不含客户端标识的字段，`Health` 语义保持不变。
+
+`Shutdown` 只接受 loopback 调用方，其余返回 `PERMISSION_DENIED`：监听地址可能在 LAN 上，而该 RPC 不受 pair 文件保护，未加限制就等于一个任何人可触发的远程停止。`SIGINT`/`SIGTERM` 仍然可用于交互式终端，但不是对外声明的停止机制。
+
+`software_version` 和 `protocols` 的唯一来源是 `package.json`（顶层 `version` 与 `lens` 段），因此管理程序在进程未运行时也能读到同样的值。`core-executor-rpc` 当前为 `4`，必须与 `lens-core` 声明的整数严格相等；本次新增这两个 RPC 时从 `3` 递增，因此该整数也是管理程序判断"这个 Executor 是否支持 Shutdown"的依据。
+
 ## 许可证
 
 本项目使用 [MIT License](./LICENSE)。

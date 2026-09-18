@@ -6,7 +6,13 @@ import { dirname, isAbsolute, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as grpc from '@grpc/grpc-js'
 import * as protoLoader from '@grpc/proto-loader'
+import { componentIdentity } from './identity.js'
 import { WorkspaceFiles, writeAtomic, type PlannedChange } from './filesystem.js'
+// A detached Executor outlives the program that started it and must not depend on that program's
+// stdio pipes. Once the read end of an inherited stdout pipe closes, the next write raises EPIPE
+// asynchronously as a stream `error` event -- try/catch around the write never sees it, and the
+// default handling would end a healthy process. stdout is a startup courtesy, not a dependency.
+process.stdout.on('error', () => undefined)
 import { FileHistory, type ReplyValue } from './history.js'
 import { runProcess, processEnvironment } from './execution/process.js'
 
@@ -70,6 +76,7 @@ if (!loopback(host) && process.env.EXECUTOR_TLS_ENABLED !== 'true') throw new Er
 // bounds write_file content, and it should be a decision rather than a library constant. Keep this
 // in step with the same constant in lens-core's src/adapters/executor.ts.
 const maxMessageBytes = 16 * 1024 * 1024
+let stopping = false
 const server = new grpc.Server({
   'grpc.max_receive_message_length': maxMessageBytes,
   'grpc.max_send_message_length': maxMessageBytes
@@ -84,6 +91,17 @@ server.addService(loaded.lens.executor.v1.Executor.service, {
     state_id: historyIdentity.id,
     state_created_at: historyIdentity.createdAt
   })),
+  // `control` rather than `unary`: both of these skip the pair check on purpose. See controlHandler.
+  identity: control(() => ({ ...identitySummary(), status: 'ready' })),
+  shutdown: control((call) => {
+    requireLoopbackPeer(call.getPeer())
+    // Reply first, stop after. A manager observes Stopped by polling, so a dropped acknowledgement
+    // is indistinguishable from an RPC that does not exist, and the reported failure would send it
+    // to a hard kill instead of a clean stop. tryShutdown drains in-flight calls, so scheduling it
+    // after this tick lets the response leave first.
+    setImmediate(() => { stopGracefully() })
+    return { status: 'stopping', ...identitySummary() }
+  }),
   readFile: unary(async (request) => ({
     ...await files.read(strings(request.workspace_paths), string(request.path), request.full_access === true)
   })),
@@ -182,9 +200,68 @@ await new Promise<void>((accept, reject) => {
 })
 process.stdout.write(`lens-executor listening at ${address}\n`)
 
-const shutdown = (): void => server.tryShutdown(() => process.exit(0))
-process.once('SIGINT', shutdown)
-process.once('SIGTERM', shutdown)
+// The graceful stop a process manager is expected to use is the Shutdown RPC, not a signal. The
+// signal handlers stay for an interactive terminal and for anything that does send one.
+process.once('SIGINT', stopGracefully)
+process.once('SIGTERM', stopGracefully)
+
+function stopGracefully(): void {
+  if (stopping) return
+  stopping = true
+  server.tryShutdown(() => process.exit(0))
+}
+
+/**
+ * A control RPC, served without the client verification that `unary` applies.
+ *
+ * Identifying the process and stopping it are the two things a process manager has to do before it
+ * could be a verified client, and while the Executor is unhealthy -- which is exactly when the pair
+ * file may be the broken thing. Neither response carries a filesystem path or any client-identifying
+ * value, so answering without verification discloses nothing the open port does not already imply.
+ * That is also why these are separate messages instead of fields on Health, which does report paths
+ * and does require verification.
+ */
+function control(handler: (call: UnaryCall) => ObjectValue): (call: UnaryCall, callback: Callback) => void {
+  return (call, callback) => {
+    try {
+      callback(null, handler(call))
+    } catch (error) {
+      callback(asServiceError(error, grpc.status.PERMISSION_DENIED), null)
+    }
+  }
+}
+
+function identitySummary(): ObjectValue {
+  const identity = componentIdentity()
+  return {
+    component: identity.component,
+    software_version: identity.softwareVersion,
+    protocols: { ...identity.protocols },
+    pid: process.pid
+  }
+}
+
+function requireLoopbackPeer(peer: string): void {
+  if (!loopbackPeer(peer)) throw serviceError('Shutdown may only be requested from the local machine.', grpc.status.PERMISSION_DENIED)
+}
+
+/**
+ * The listen host may be a LAN address, and Shutdown is not gated by the pair file, so without this
+ * the RPC would be an unauthenticated remote stop for anyone who can reach the port.
+ */
+function loopbackPeer(peer: string): boolean {
+  // grpc-js reports a peer as `ipv4:127.0.0.1:54321`, `ipv6:[::1]:54321` or `unix:<path>`. Anything
+  // that is not an IP peer cannot be shown to be local here, so it is refused.
+  const withoutScheme = peer.replace(/^ipv[46]:/u, '')
+  if (withoutScheme === peer && !/^\d|^\[/u.test(peer)) return false
+  const closing = withoutScheme.indexOf(']')
+  const host = withoutScheme.startsWith('[') && closing > 0
+    ? withoutScheme.slice(1, closing)
+    : withoutScheme.replace(/:\d+$/u, '')
+  // A dual-stack listener reports an IPv4 peer in mapped form.
+  const normalized = host.toLowerCase().replace(/^::ffff:/u, '')
+  return normalized === '::1' || /^127\./u.test(normalized)
+}
 
 function unary(handler: (request: ObjectValue, signal: AbortSignal) => Promise<ObjectValue> | ObjectValue): (call: UnaryCall, callback: Callback) => void {
   return (call, callback) => {
