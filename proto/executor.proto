@@ -4,6 +4,8 @@ package lens.executor.v1;
 
 service Executor {
   rpc Health(HealthRequest) returns (HealthResponse);
+  rpc Identity(IdentityRequest) returns (IdentityResponse);
+  rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
   rpc ReadFile(ReadFileRequest) returns (ReadFileResponse);
   rpc WriteFile(WriteFileRequest) returns (WriteFileResponse);
   rpc EditFile(EditFileRequest) returns (EditFileResponse);
@@ -31,6 +33,37 @@ message HealthResponse {
   string state_dir = 3;
   string state_id = 4;
   string state_created_at = 5;
+}
+
+// Identity for an external process manager: which program answers this port, which independent
+// software version it is, which integer protocol version it speaks, and which OS process serves it.
+//
+// Deliberately separate from Health rather than added to it. Health requires a verified client and
+// reports allowed_parent_dir and state_dir, so it cannot answer a manager: identifying the process
+// is what a manager does *before* it can be verified, and it has to work while the Executor is
+// unhealthy. This message therefore carries no filesystem paths and no client-identifying values,
+// which is what lets it be served without verification.
+message IdentityRequest {}
+message IdentityResponse {
+  string component = 1;
+  string software_version = 2;
+  // Compared against the adjacent component by strict equality. Not SemVer, no ranges.
+  map<string, int32> protocols = 3;
+  int32 pid = 4;
+  string status = 5;
+}
+
+// Graceful stop as a component control path rather than an OS signal. Served without client
+// verification for the same reason as Identity -- stopping an Executor whose pair file is invalid
+// is the main case -- and therefore restricted to loopback callers, since the listen host may be
+// reachable from a LAN and an unauthenticated remote stop would be a trivial denial of service.
+message ShutdownRequest {}
+message ShutdownResponse {
+  string status = 1;
+  string component = 2;
+  string software_version = 3;
+  map<string, int32> protocols = 4;
+  int32 pid = 5;
 }
 
 message ReadFileRequest {
