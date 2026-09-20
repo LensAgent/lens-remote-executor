@@ -1,14 +1,8 @@
 name: Release package
 
 on:
-  push:
   workflow_dispatch:
-    inputs:
-      publish:
-        description: Publish to npm instead of running a dry run
-        required: true
-        default: false
-        type: boolean
+
 
 permissions:
   contents: read
