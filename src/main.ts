@@ -105,6 +105,7 @@ server.addService(loaded.lens.executor.v1.Executor.service, {
   readFile: unary(async (request) => ({
     ...await files.read(strings(request.workspace_paths), string(request.path), request.full_access === true)
   })),
+  viewImage: unary(async (request) => files.viewImage(strings(request.workspace_paths), string(request.path), request.full_access === true)),
   writeFile: unary(async (request) => {
     const digest = requestDigest(['writeFile', strings(request.workspace_paths), string(request.path), text(request.content), request.full_access === true])
     return history.once(string(request.workspace_id), string(request.call_id), digest, async () => {

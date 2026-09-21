@@ -68,6 +68,33 @@ export class WorkspaceFiles {
     }
   }
 
+  async viewImage(paths: readonly string[], path: string, fullAccess: boolean): Promise<{ readonly data: string; readonly media_type: string }> {
+    const handle = await open(await this.existing(paths, path, fullAccess), 'r')
+    try {
+      const maximum = 5 * 1024 * 1024
+      const info = await handle.stat()
+      if (!info.isFile()) throw new Error('Image path must be a regular file.')
+      if (info.size > maximum) throw new Error('Image exceeds the 5 MiB limit.')
+      const buffer = Buffer.alloc(maximum + 1)
+      let offset = 0
+      while (offset < buffer.length) {
+        const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, null)
+        if (bytesRead === 0) break
+        offset += bytesRead
+      }
+      if (offset > maximum) throw new Error('Image exceeds the 5 MiB limit.')
+      const bytes = buffer.subarray(0, offset)
+      const mediaType = bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) ? 'image/png'
+        : bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff ? 'image/jpeg'
+        : ['GIF87a', 'GIF89a'].includes(bytes.toString('ascii', 0, 6)) ? 'image/gif'
+        : bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP' ? 'image/webp' : null
+      if (mediaType === null) throw new Error('Unsupported image format. Expected PNG, JPEG, GIF or WebP.')
+      return { data: bytes.toString('base64'), media_type: mediaType }
+    } finally {
+      await handle.close()
+    }
+  }
+
   // Returns the change to be made instead of making it: the caller records the exact before/after
   // bytes in the file history first, because after the write the before bytes are unrecoverable.
   // `before` is the raw bytes, not a UTF-8 decode, so content that is not valid UTF-8 can still be
