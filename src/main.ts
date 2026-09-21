@@ -102,8 +102,12 @@ server.addService(loaded.lens.executor.v1.Executor.service, {
     setImmediate(() => { stopGracefully() })
     return { status: 'stopping', ...identitySummary() }
   }),
-  readFile: unary(async (request) => ({
-    ...await files.read(strings(request.workspace_paths), string(request.path), request.full_access === true)
+  readFile: unary(async (request, signal) => ({
+    ...await files.read(strings(request.workspace_paths), string(request.path), request.full_access === true, range(request.max_bytes, 65536, 4, 262144), {
+      startLine: range(request.start_line, 1, 1, Number.MAX_SAFE_INTEGER),
+      maxLines: range(request.max_lines, 2000, 1, 10000),
+      offset: range(request.offset, 0, 0, Number.MAX_SAFE_INTEGER), textOnly: true, signal
+    })
   })),
   viewImage: unary(async (request) => files.viewImage(strings(request.workspace_paths), string(request.path), request.full_access === true)),
   writeFile: unary(async (request) => {
@@ -315,7 +319,7 @@ function requestDigest(fields: readonly (string | boolean | readonly string[])[]
 
 async function glob(request: ObjectValue, signal: AbortSignal): Promise<ObjectValue> {
   const matcher = wildcard(string(request.pattern))
-  const maximum = positive(request.max_results, 1000)
+  const maximum = range(request.max_results, 1000, 1, 10000)
   const matches: string[] = []
   let truncated = false
   for await (const file of files.walk(strings(request.workspace_paths), optionalString(request.path) ?? '.', request.include_hidden === true, request.full_access === true)) {
@@ -333,26 +337,24 @@ async function glob(request: ObjectValue, signal: AbortSignal): Promise<ObjectVa
 async function grep(request: ObjectValue, signal: AbortSignal): Promise<ObjectValue> {
   const expression = searchExpression(string(request.pattern), request.literal === true, request.case_insensitive === true)
   const fileMatcher = optionalString(request.glob) === undefined ? null : wildcard(string(request.glob))
-  const maximum = positive(request.max_results, 1000)
-  const maxBytes = positive(request.max_bytes_per_file, 1048576)
+  const maximum = range(request.max_results, 1000, 1, 10000)
+  const maxBytes = range(request.max_bytes_per_file, 1048576, 4, 10485760)
   const matches: ObjectValue[] = []
   let truncated = false
   for await (const file of files.walk(strings(request.workspace_paths), optionalString(request.path) ?? '.', request.include_hidden === true, request.full_access === true)) {
     if (signal.aborted) throw signal.reason
     if (fileMatcher !== null && !fileMatcher.test(file.relativePath)) continue
-    const content = await files.read(strings(request.workspace_paths), file.absolutePath, request.full_access === true, maxBytes)
+    const content = await files.read(strings(request.workspace_paths), file.absolutePath, request.full_access === true, maxBytes, { signal })
     truncated ||= content.truncated
     if (content.content.includes('\0')) continue
     for (const [index, line] of content.content.split(/\r?\n/u).entries()) {
       expression.lastIndex = 0
       if (!expression.test(line)) continue
       if (matches.length === maximum) {
-        truncated = true
-        break
+        return { matches, count: matches.length, truncated: true }
       }
       matches.push({ path: file.absolutePath, line: index + 1, text: line })
     }
-    if (matches.length === maximum) break
   }
   return { matches, count: matches.length, truncated }
 }
@@ -537,6 +539,13 @@ function stringRecord(value: unknown): Readonly<Record<string, string>> {
 
 function positive(value: unknown, fallback: number): number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : fallback
+}
+
+function range(value: unknown, fallback: number, minimum: number, maximum: number): number {
+  // Protobuf scalar fields omitted by a caller arrive as zero.
+  if (value === undefined || value === 0) return fallback
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < minimum || value > maximum) throw new Error(`Expected an integer between ${minimum} and ${maximum}.`)
+  return value
 }
 
 function loopback(value: string): boolean {

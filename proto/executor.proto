@@ -71,10 +71,18 @@ message ReadFileRequest {
   repeated string workspace_paths = 1;
   string path = 2;
   bool full_access = 3;
+  int64 start_line = 4; // 1-based; zero defaults to 1.
+  int32 max_lines = 5; // Zero defaults to 2000; at most 10000.
+  int32 max_bytes = 6; // Zero defaults to 65536; otherwise 4..262144.
+  int64 offset = 7; // UTF-8 byte offset for continuation; excludes start_line > 1.
 }
 message ReadFileResponse {
   string content = 1;
   bool truncated = 2;
+  int64 offset = 3;
+  int64 next_offset = 4;
+  bool eof = 5;
+  int64 size_bytes = 6;
 }
 
 message ViewImageResponse {
