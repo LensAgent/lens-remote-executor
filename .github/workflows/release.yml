@@ -1,7 +1,6 @@
 name: Release package
 
 on:
-  push:
   workflow_dispatch:
     inputs:
       publish:
