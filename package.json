@@ -1,6 +1,6 @@
 {
   "name": "@lensagent/executor",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Lens Harness Executor: the validation boundary for file, terminal, Git and search Capabilities.",
   "license": "MIT",
   "repository": {
