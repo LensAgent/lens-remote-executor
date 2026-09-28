@@ -1,12 +1,14 @@
 #!/usr/bin/env node
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
-import { readFile } from 'node:fs/promises'
-import { dirname, isAbsolute, resolve } from 'node:path'
+import { readFile, rename, writeFile } from 'node:fs/promises'
+import { basename, dirname, isAbsolute, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { watch, type FSWatcher } from 'node:fs'
 import * as grpc from '@grpc/grpc-js'
 import * as protoLoader from '@grpc/proto-loader'
 import { componentIdentity } from './identity.js'
+import { loopbackPeer, qualifiesForAutoApproval } from './access-policy.js'
 import { WorkspaceFiles, writeAtomic, type PlannedChange } from './filesystem.js'
 // A detached Executor outlives the program that started it and must not depend on that program's
 // stdio pipes. Once the read end of an inherited stdout pipe closes, the next write raises EPIPE
@@ -20,26 +22,191 @@ type ObjectValue = Readonly<Record<string, unknown>>
 type UnaryCall = grpc.ServerUnaryCall<ObjectValue, ObjectValue>
 type Callback = grpc.sendUnaryData<ObjectValue>
 
+interface PairRecord {
+  client_id: string
+  client_kind: 'native' | 'browser'
+  mac: string | null
+  hardware_id: string | null
+  browser_fingerprint: string | null
+  isVerified: boolean
+  label: string | null
+  first_seen_at: string
+  last_seen_at: string
+}
+
+/** What a caller claims to be, derived from its metadata alone and therefore not yet trusted. */
+interface ClaimedClient {
+  readonly clientId: string
+  readonly kind: 'native' | 'browser'
+  readonly mac: string | null
+  readonly hardwareId: string | null
+  readonly browserFingerprint: string | null
+}
+
+/**
+ * Who may call the Executor.
+ *
+ * A caller on this machine that identifies itself as a native component is approved on first contact and
+ * recorded as approved. The reasoning is about what the pair file can actually defend: a local process running
+ * as this user could execute the same commands directly, so refusing it protects nothing, while the cases that
+ * do matter -- a caller from another machine, and a browser -- still require a person to approve them.
+ *
+ * `native` is required as well as loopback because a web page can reach 127.0.0.1, and a browser fingerprint is
+ * supplied by whatever is on the other end.
+ *
+ * An unknown caller that does not qualify is recorded unverified rather than merely refused. Without that there
+ * was nothing for anyone to approve: the Executor never wrote this file, so its documented manual-approval path
+ * could not be reached at all.
+ *
+ * A caller already recorded as unverified stays refused. Approval is a decision a person made, and revoking one
+ * must not be undone by the next request.
+ */
 class ExecutorAccess {
-  private constructor(readonly verified: ReadonlySet<string>, readonly autoVerify: boolean) {}
+  #records: Map<string, PairRecord>
+  #writeTail: Promise<unknown> = Promise.resolve()
+  #watcher: FSWatcher | undefined
+
+  private constructor(readonly path: string, records: readonly PairRecord[], readonly autoVerify: boolean) {
+    this.#records = new Map(records.map((entry) => [entry.client_id, entry]))
+  }
 
   static async load(path: string): Promise<ExecutorAccess> {
-    if (process.env.EXECUTOR_AUTO_VERIFY === 'true') return new ExecutorAccess(new Set(), true)
-    const document = JSON.parse(await readFile(path, 'utf8')) as { clients?: readonly { client_id?: string; isVerified?: boolean }[] }
-    return new ExecutorAccess(new Set((document.clients ?? []).filter((entry) => entry.isVerified === true && typeof entry.client_id === 'string').map((entry) => entry.client_id as string)), false)
+    // Kept working for anyone who set it, though local components no longer need it.
+    if (process.env.EXECUTOR_AUTO_VERIFY === 'true') return new ExecutorAccess(path, [], true)
+    const access = new ExecutorAccess(path, await readPairFile(path), false)
+    access.#watch()
+    return access
   }
 
-  authorize(metadata: grpc.Metadata): void {
-    if (this.autoVerify) return
-    const kind = metadataText(metadata, 'x-lens-client-kind')
-    const payload = kind === 'native'
-      ? `lens-client-id-v1\nkind=native\nmac=${normalizeMac(metadataText(metadata, 'x-lens-client-mac'))}\nhardware_id_b64=${base64(metadataText(metadata, 'x-lens-hardware-id'))}`
-      : kind === 'browser'
-        ? `lens-client-id-v1\nkind=browser\nbrowser_fingerprint_b64=${base64(metadataText(metadata, 'x-lens-browser-fingerprint'))}`
-        : ''
-    const clientId = payload === '' ? '' : `sha256:${createHash('sha256').update(payload).digest('hex')}`
-    if (!this.verified.has(clientId)) throw serviceError('Executor client is not verified.', grpc.status.UNAUTHENTICATED)
+  /** Reloads when the file changes, so approving a client in a manager takes effect without a restart. */
+  #watch(): void {
+    try {
+      this.#watcher = watch(dirname(this.path), (_event, filename) => {
+        if (filename !== null && filename !== basename(this.path)) return
+        this.#writeTail = this.#writeTail.then(async () => {
+          this.#records = new Map((await readPairFile(this.path)).map((entry) => [entry.client_id, entry]))
+        }).catch(() => undefined)
+      })
+      this.#watcher.unref()
+    } catch {
+      // Watching is a convenience; a platform that refuses it still works, it just needs a restart.
+    }
   }
+
+  close(): void {
+    this.#watcher?.close()
+    this.#watcher = undefined
+  }
+
+  async authorize(metadata: grpc.Metadata, peer: string): Promise<void> {
+    if (this.autoVerify) return
+    const client = claimedClient(metadata)
+    if (client === null) throw serviceError('Executor client is not verified.', grpc.status.UNAUTHENTICATED)
+
+    const record = this.#records.get(client.clientId)
+    if (record !== undefined) {
+      if (record.isVerified) return
+      throw serviceError('Executor client is not verified.', grpc.status.UNAUTHENTICATED)
+    }
+
+    // First contact. `getPeer()` is the transport's own view of the connection and cannot be set by the caller,
+    // which is why the decision rests on it rather than on anything in the metadata.
+    const local = qualifiesForAutoApproval(client.kind, peer)
+    await this.#record(client, local)
+    if (local) return
+    throw serviceError('Executor client is not verified.', grpc.status.UNAUTHENTICATED)
+  }
+
+  /** Appends a client, verified or not, one write at a time. */
+  #record(client: ClaimedClient, verified: boolean): Promise<void> {
+    const write = this.#writeTail.then(async () => {
+      const records = [...await readPairFile(this.path)]
+      if (records.some((entry) => entry.client_id === client.clientId)) {
+        this.#records = new Map(records.map((entry) => [entry.client_id, entry]))
+        return
+      }
+      if (records.length >= 4096) throw serviceError('The pair file reached its client limit.', grpc.status.RESOURCE_EXHAUSTED)
+      const timestamp = new Date().toISOString()
+      records.push({
+        client_id: client.clientId,
+        client_kind: client.kind,
+        mac: client.mac,
+        hardware_id: client.hardwareId,
+        browser_fingerprint: client.browserFingerprint,
+        isVerified: verified,
+        // Says how it came to be approved, so a person reviewing the file can tell it apart from their own
+        // decision and withdraw it.
+        label: verified ? 'Approved automatically: local native client' : null,
+        first_seen_at: timestamp,
+        last_seen_at: timestamp
+      })
+      const source = `${JSON.stringify({ clients: records }, null, 2)}\n`
+      if (Buffer.byteLength(source) > 1_048_576) throw serviceError('The pair file reached its size limit.', grpc.status.RESOURCE_EXHAUSTED)
+      const temporary = `${this.path}.${process.pid}.${randomUUID()}.tmp`
+      await writeFile(temporary, source, 'utf8')
+      await rename(temporary, this.path)
+      this.#records = new Map(records.map((entry) => [entry.client_id, entry]))
+    })
+    this.#writeTail = write.catch(() => undefined)
+    return write
+  }
+}
+
+/** The client a caller claims to be, or null when it claims nothing recognisable. */
+function claimedClient(metadata: grpc.Metadata): ClaimedClient | null {
+  const kind = metadataText(metadata, 'x-lens-client-kind')
+  if (kind === 'native') {
+    const mac = normalizeMac(metadataText(metadata, 'x-lens-client-mac'))
+    const hardwareId = metadataText(metadata, 'x-lens-hardware-id')
+    return {
+      clientId: `sha256:${createHash('sha256').update(`lens-client-id-v1\nkind=native\nmac=${mac}\nhardware_id_b64=${base64(hardwareId)}`).digest('hex')}`,
+      kind: 'native',
+      mac: mac === '' ? null : mac,
+      hardwareId: hardwareId === '' ? null : hardwareId,
+      browserFingerprint: null
+    }
+  }
+  if (kind === 'browser') {
+    const fingerprint = metadataText(metadata, 'x-lens-browser-fingerprint')
+    return {
+      clientId: `sha256:${createHash('sha256').update(`lens-client-id-v1\nkind=browser\nbrowser_fingerprint_b64=${base64(fingerprint)}`).digest('hex')}`,
+      kind: 'browser',
+      mac: null,
+      hardwareId: null,
+      browserFingerprint: fingerprint === '' ? null : fingerprint
+    }
+  }
+  return null
+}
+
+/** Reads the pair file, treating a missing one as empty so a first run needs no setup. */
+async function readPairFile(path: string): Promise<readonly PairRecord[]> {
+  let source: string
+  try {
+    source = await readFile(path, 'utf8')
+  } catch (error) {
+    if ((error as { code?: string }).code === 'ENOENT') return []
+    throw error
+  }
+  const document = JSON.parse(source) as { clients?: readonly Partial<PairRecord>[] }
+  const clients = document.clients ?? []
+  const records: PairRecord[] = []
+  for (const entry of clients) {
+    const kind = entry.client_kind
+    if (typeof entry.client_id !== 'string' || (kind !== 'native' && kind !== 'browser')) continue
+    records.push({
+      client_id: entry.client_id,
+      client_kind: kind,
+      mac: typeof entry.mac === 'string' ? entry.mac : null,
+      hardware_id: typeof entry.hardware_id === 'string' ? entry.hardware_id : null,
+      browser_fingerprint: typeof entry.browser_fingerprint === 'string' ? entry.browser_fingerprint : null,
+      isVerified: entry.isVerified === true,
+      label: typeof entry.label === 'string' ? entry.label : null,
+      first_seen_at: typeof entry.first_seen_at === 'string' ? entry.first_seen_at : new Date().toISOString(),
+      last_seen_at: typeof entry.last_seen_at === 'string' ? entry.last_seen_at : new Date().toISOString()
+    })
+  }
+  return records
 }
 
 // executor owns executor.proto (executor/proto/executor.proto). core keeps its own copy at
@@ -102,9 +269,14 @@ server.addService(loaded.lens.executor.v1.Executor.service, {
     setImmediate(() => { stopGracefully() })
     return { status: 'stopping', ...identitySummary() }
   }),
-  readFile: unary(async (request) => ({
-    ...await files.read(strings(request.workspace_paths), string(request.path), request.full_access === true)
+  readFile: unary(async (request, signal) => ({
+    ...await files.read(strings(request.workspace_paths), string(request.path), request.full_access === true, range(request.max_bytes, 65536, 4, 262144), {
+      startLine: range(request.start_line, 1, 1, Number.MAX_SAFE_INTEGER),
+      maxLines: range(request.max_lines, 2000, 1, 10000),
+      offset: range(request.offset, 0, 0, Number.MAX_SAFE_INTEGER), textOnly: true, signal
+    })
   })),
+  viewImage: unary(async (request) => files.viewImage(strings(request.workspace_paths), string(request.path), request.full_access === true)),
   writeFile: unary(async (request) => {
     const digest = requestDigest(['writeFile', strings(request.workspace_paths), string(request.path), text(request.content), request.full_access === true])
     return history.once(string(request.workspace_id), string(request.call_id), digest, async () => {
@@ -208,6 +380,8 @@ process.once('SIGTERM', stopGracefully)
 function stopGracefully(): void {
   if (stopping) return
   stopping = true
+  // The pair-file watcher holds no work open, but closing it keeps the shutdown tidy and symmetrical.
+  access.close()
   server.tryShutdown(() => process.exit(0))
 }
 
@@ -245,38 +419,25 @@ function requireLoopbackPeer(peer: string): void {
   if (!loopbackPeer(peer)) throw serviceError('Shutdown may only be requested from the local machine.', grpc.status.PERMISSION_DENIED)
 }
 
-/**
- * The listen host may be a LAN address, and Shutdown is not gated by the pair file, so without this
- * the RPC would be an unauthenticated remote stop for anyone who can reach the port.
- */
-function loopbackPeer(peer: string): boolean {
-  // grpc-js reports a peer as `ipv4:127.0.0.1:54321`, `ipv6:[::1]:54321` or `unix:<path>`. Anything
-  // that is not an IP peer cannot be shown to be local here, so it is refused.
-  const withoutScheme = peer.replace(/^ipv[46]:/u, '')
-  if (withoutScheme === peer && !/^\d|^\[/u.test(peer)) return false
-  const closing = withoutScheme.indexOf(']')
-  const host = withoutScheme.startsWith('[') && closing > 0
-    ? withoutScheme.slice(1, closing)
-    : withoutScheme.replace(/:\d+$/u, '')
-  // A dual-stack listener reports an IPv4 peer in mapped form.
-  const normalized = host.toLowerCase().replace(/^::ffff:/u, '')
-  return normalized === '::1' || /^127\./u.test(normalized)
-}
 
 function unary(handler: (request: ObjectValue, signal: AbortSignal) => Promise<ObjectValue> | ObjectValue): (call: UnaryCall, callback: Callback) => void {
   return (call, callback) => {
-    try {
-      access.authorize(call.metadata)
-    } catch (error) {
-      callback(asServiceError(error, grpc.status.UNAUTHENTICATED), null)
-      return
-    }
-    const controller = new AbortController()
-    call.once('cancelled', () => controller.abort(new Error('RPC cancelled.')))
-    void Promise.resolve(handler(call.request, controller.signal)).then(
-      (response) => callback(null, response),
-      (error: unknown) => callback(asServiceError(error, grpc.status.INVALID_ARGUMENT), null)
-    )
+    // Awaited rather than checked synchronously: approving a client on first contact writes the pair file, and
+    // the handler must not run until that decision has been made.
+    void (async () => {
+      try {
+        await access.authorize(call.metadata, call.getPeer())
+      } catch (error) {
+        callback(asServiceError(error, grpc.status.UNAUTHENTICATED), null)
+        return
+      }
+      const controller = new AbortController()
+      call.once('cancelled', () => controller.abort(new Error('RPC cancelled.')))
+      void Promise.resolve(handler(call.request, controller.signal)).then(
+        (response) => callback(null, response),
+        (error: unknown) => callback(asServiceError(error, grpc.status.INVALID_ARGUMENT), null)
+      )
+    })()
   }
 }
 
@@ -314,7 +475,7 @@ function requestDigest(fields: readonly (string | boolean | readonly string[])[]
 
 async function glob(request: ObjectValue, signal: AbortSignal): Promise<ObjectValue> {
   const matcher = wildcard(string(request.pattern))
-  const maximum = positive(request.max_results, 1000)
+  const maximum = range(request.max_results, 1000, 1, 10000)
   const matches: string[] = []
   let truncated = false
   for await (const file of files.walk(strings(request.workspace_paths), optionalString(request.path) ?? '.', request.include_hidden === true, request.full_access === true)) {
@@ -332,26 +493,24 @@ async function glob(request: ObjectValue, signal: AbortSignal): Promise<ObjectVa
 async function grep(request: ObjectValue, signal: AbortSignal): Promise<ObjectValue> {
   const expression = searchExpression(string(request.pattern), request.literal === true, request.case_insensitive === true)
   const fileMatcher = optionalString(request.glob) === undefined ? null : wildcard(string(request.glob))
-  const maximum = positive(request.max_results, 1000)
-  const maxBytes = positive(request.max_bytes_per_file, 1048576)
+  const maximum = range(request.max_results, 1000, 1, 10000)
+  const maxBytes = range(request.max_bytes_per_file, 1048576, 4, 10485760)
   const matches: ObjectValue[] = []
   let truncated = false
   for await (const file of files.walk(strings(request.workspace_paths), optionalString(request.path) ?? '.', request.include_hidden === true, request.full_access === true)) {
     if (signal.aborted) throw signal.reason
     if (fileMatcher !== null && !fileMatcher.test(file.relativePath)) continue
-    const content = await files.read(strings(request.workspace_paths), file.absolutePath, request.full_access === true, maxBytes)
+    const content = await files.read(strings(request.workspace_paths), file.absolutePath, request.full_access === true, maxBytes, { signal })
     truncated ||= content.truncated
     if (content.content.includes('\0')) continue
     for (const [index, line] of content.content.split(/\r?\n/u).entries()) {
       expression.lastIndex = 0
       if (!expression.test(line)) continue
       if (matches.length === maximum) {
-        truncated = true
-        break
+        return { matches, count: matches.length, truncated: true }
       }
       matches.push({ path: file.absolutePath, line: index + 1, text: line })
     }
-    if (matches.length === maximum) break
   }
   return { matches, count: matches.length, truncated }
 }
@@ -536,6 +695,13 @@ function stringRecord(value: unknown): Readonly<Record<string, string>> {
 
 function positive(value: unknown, fallback: number): number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : fallback
+}
+
+function range(value: unknown, fallback: number, minimum: number, maximum: number): number {
+  // Protobuf scalar fields omitted by a caller arrive as zero.
+  if (value === undefined || value === 0) return fallback
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < minimum || value > maximum) throw new Error(`Expected an integer between ${minimum} and ${maximum}.`)
+  return value
 }
 
 function loopback(value: string): boolean {
