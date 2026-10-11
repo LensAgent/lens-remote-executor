@@ -4,7 +4,7 @@
 
 ## 项目状态
 
-`lens-remote-executor` 是 [Lens Harness](https://github.com/LensAgent/lens-core) 的 Executor 服务：独立的 gRPC 进程，是文件、终端、Git 和搜索 Capability 的唯一校验边界。本仓库与 `lens-core` 仓库没有共享代码、没有共享 workspace、没有相互的源码依赖，只通过 gRPC 端口通信。当前执行基线是本仓库的项目源码、`proto/executor.proto`、配置、脚本和可复核运行结果；以项目代码为根。
+`lens-remote-executor` 是 [Lens Harness](https://github.com/LensAgent/lens-core) 的 Executor 服务：独立的 gRPC 进程，是文件和终端 Capability 的唯一校验边界。本仓库与 `lens-core` 仓库没有共享代码、没有共享 workspace、没有相互的源码依赖，只通过 gRPC 端口通信。当前执行基线是本仓库的项目源码、`proto/executor.proto`、配置、脚本和可复核运行结果；以项目代码为根。
 
 ## 执行基线
 
@@ -21,12 +21,12 @@
 - TypeScript 必须开启 `strict`、`noUncheckedIndexedAccess` 和 `exactOptionalPropertyTypes`（见 `tsconfig.json`）。
 - 必须使用 ESM。
 - `WorkspaceFiles`（`src/filesystem.ts`）是 Workspace 路径校验的唯一实现；新增文件相关 RPC 必须经过它的路径校验方法（`existing`/`target`/`validateRoots`），不得绕过。`RevertCall`/`DescribeCallHistory` 的路径来自历史记录而不是请求参数，因此 `FileHistory` 接收一个注入的校验回调，并且用回调返回的路径写盘；校验失败记为 `outside_workspace` 冲突，`force` 不得豁免它。
-- `FileHistory`（`src/history.ts`）是文件历史的唯一实现，也是本服务唯一的持久状态。`revert` 与 `describe` 必须共用 `#plan` 模拟，否则预览和实际执行会对同一份输入给出不同判断；`describe` 不得写任何东西。`WriteFile`/`EditFile` 必须先 `replay`（幂等检查）、再 plan、再 `prepare`、再写盘、再 `markCommitted`/`markAborted`。`replay` 必须在 plan 之前：重试的 `edit_file` 走到 `planEdit` 会因为第一次已经改过而报 "old_string was not found"。顺序反过来会让修改前的字节永久丢失。历史存储要求 PATH 上有 `git`。
+- `FileHistory`（`src/history.ts`）是文件历史的唯一实现，也是本服务唯一的持久状态。`revert` 与 `describe` 必须共用 `#plan` 模拟，否则预览和实际执行会对同一份输入给出不同判断；`describe` 不得写任何东西。`EditFile`/`PatchFile` 必须先 `replay`（幂等检查）、再 plan、再 `prepare`、再写盘、再 `markCommitted`/`markAborted`。`replay` 必须在 plan 之前：重试的 `edit_file` 走到 `planEdit` 会因为第一次已经改过而报 "old_string was not found"。顺序反过来会让修改前的字节永久丢失。历史存储要求 PATH 上有 `git`。
 - Workspace 文件的写入必须走 `writeAtomic`（临时文件 + rename），使失败语义是"写入没有发生"而不是"文件损坏"；写入目标必须是 `WorkspaceFiles.canonical()` 解析出的真实路径，否则 rename 会把 symlink 替换成普通文件。
 - 同一个文件的"读旧内容—记录—写盘—确认"必须包在 `FileHistory.serialize`（按真实路径的锁）里。Core 的 Resource Claim 看不穿 symlink/junction/别名，历史完整性不能依赖它。嵌套顺序只能是先路径锁、后 Workspace 锁——`revert` 同样如此：它必须在取 Workspace 锁之前就算出并锁住全部受影响文件（按锁键排序去重），否则会与写入路径形成死锁或自锁。
 - `#write` 只能通过 `refs/lens/staging/<call-id>` 加一次原子的 `update-ref --stdin` CAS 来移动正式 ref，不得让 `fast-import` 直接写正式 ref；CAS 失败时必须删掉 staging ref，否则对象永远不可回收。
 - `workspace_id`/`call_id` 来自 `lens-core`，被用作目录名和 Git ref 组件，必须经过 `src/history.ts` 的 `valid()` 校验，不得直接拼接。
-- `RunCommand`/`GitRun` 不提供、也不得声称提供 OS 级沙箱；校验只发生在命令的起始 `cwd` 和（`git`）路径型参数上，不覆盖命令执行后的任意文件系统访问。
+- `RunCommand` 不提供、也不得声称提供 OS 级沙箱；校验只发生在命令的起始 `cwd` 上，不覆盖命令执行后的任意文件系统访问。
 - 不得引入 workspace 协议依赖或假设本仓库与 `lens-core` 共享 `node_modules`/`pnpm-lock.yaml`；本仓库必须能够独立 `pnpm install && pnpm run build && pnpm run start`，不依赖仓库外的任何路径。
 
 ## 工作步骤

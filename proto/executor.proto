@@ -8,8 +8,8 @@ service Executor {
   rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
   rpc ReadFile(ReadFileRequest) returns (ReadFileResponse);
   rpc ViewImage(ReadFileRequest) returns (ViewImageResponse);
-  rpc WriteFile(WriteFileRequest) returns (WriteFileResponse);
-  rpc EditFile(EditFileRequest) returns (EditFileResponse);
+  rpc EditFile(EditFileRequest) returns (FileChangeResponse);
+  rpc PatchFile(PatchFileRequest) returns (FileChangeResponse);
   rpc RevertCall(RevertCallRequest) returns (RevertCallResponse);
   rpc DescribeCallHistory(DescribeCallHistoryRequest) returns (DescribeCallHistoryResponse);
   rpc DeleteCallHistory(DeleteCallHistoryRequest) returns (DeleteCallHistoryResponse);
@@ -17,8 +17,6 @@ service Executor {
   rpc Grep(GrepRequest) returns (GrepResponse);
   rpc BrowseProject(BrowseProjectRequest) returns (BrowseProjectResponse);
   rpc RunCommand(RunCommandRequest) returns (RunCommandResponse);
-  rpc GitRun(GitRunRequest) returns (GitRunResponse);
-  rpc InternetSearch(InternetSearchRequest) returns (InternetSearchResponse);
   rpc ListAllowedParent(ListAllowedParentRequest) returns (ListAllowedParentResponse);
   rpc ValidateWorkspacePaths(ValidateWorkspacePathsRequest) returns (ValidateWorkspacePathsResponse);
   rpc OpenInFileManager(OpenInFileManagerRequest) returns (OpenInFileManagerResponse);
@@ -83,6 +81,8 @@ message ReadFileResponse {
   int64 next_offset = 4;
   bool eof = 5;
   int64 size_bytes = 6;
+  string kind = 7; // file | directory; directory content lists sorted names, with / for directories.
+  int64 total_entries = 8; // Directory entry count, zero for a file.
 }
 
 message ViewImageResponse {
@@ -90,38 +90,37 @@ message ViewImageResponse {
   string media_type = 2;
 }
 
-message WriteFileRequest {
-  repeated string workspace_paths = 1;
-  string path = 2;
-  string content = 3;
-  bool full_access = 4;
-  // Identify the change in the Executor's file history. Both are required: the Executor records
-  // the exact before/after bytes under (workspace_id, call_id) so RevertCall can restore them.
-  string workspace_id = 5;
-  string call_id = 6;
+message FileEdit {
+  string old_string = 1;
+  string new_string = 2;
+  bool replace_all = 3;
 }
-message WriteFileResponse {
-  string relative_path = 1;
-  int64 bytes = 2;
-}
-
 message EditFileRequest {
   repeated string workspace_paths = 1;
   string path = 2;
-  string old_string = 3;
-  string new_string = 4;
-  bool replace_all = 5;
+  string operation = 3; // create | edit | rewrite
+  optional string content = 4; // Required for create/rewrite, including an empty string.
+  repeated FileEdit edits = 5; // Required for edit; applied in order, then committed once.
   bool full_access = 6;
   string workspace_id = 7;
   string call_id = 8;
 }
-message EditFileResponse {
-  string relative_path = 1;
-  int32 replacements = 2;
-  int64 bytes = 3;
+message PatchFileRequest {
+  repeated string workspace_paths = 1;
+  string path = 2;
+  string patch = 3; // Update hunks only; every hunk refers to the original file.
+  bool full_access = 4;
+  string workspace_id = 5;
+  string call_id = 6;
+}
+message FileChangeResponse {
+  string path = 1;
+  bool changed = 2;
+  int32 units_applied = 3;
+  int64 bytes_written = 4;
 }
 
-// Restores the files recorded for one or more previous WriteFile/EditFile Calls. The Executor
+// Restores the files recorded for one or more previous EditFile/PatchFile Calls. The Executor
 // orders them by its own per-Workspace sequence and verifies, for every path, that the content on
 // disk is still what the Call left behind. Any mismatch is reported in `conflicts` and nothing is
 // written unless `force` is set.
@@ -264,37 +263,6 @@ message RunCommandResponse {
   int64 duration_ms = 5;
   bool stdout_truncated = 6;
   bool stderr_truncated = 7;
-}
-
-message GitRunRequest {
-  repeated string workspace_paths = 1;
-  repeated string args = 2;
-  string cwd = 3;
-  int32 timeout_ms = 4;
-  int32 output_limit_bytes = 5;
-  bool full_access = 6;
-}
-message GitRunResponse {
-  int32 exit_code = 1;
-  string stdout = 2;
-  string stderr = 3;
-  int64 duration_ms = 4;
-  bool stdout_truncated = 5;
-  bool stderr_truncated = 6;
-}
-
-message InternetSearchRequest {
-  string query = 1;
-  int32 max_results = 2;
-}
-message SearchResult {
-  string title = 1;
-  string url = 2;
-  string snippet = 3;
-}
-message InternetSearchResponse {
-  repeated SearchResult results = 1;
-  string provider = 2;
 }
 
 message ListAllowedParentRequest { string path = 1; }

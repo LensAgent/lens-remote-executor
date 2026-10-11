@@ -2,7 +2,7 @@
 
 # lens-remote-executor
 
-`lens-remote-executor` 是 [Lens Harness](https://github.com/LensAgent/lens-core) 的 Executor 服务：一个独立的 gRPC 进程，承担文件、终端、Git 和搜索 Capability 的唯一校验边界。它是 `lens-core`（Kernel/Server）的运行时对端，两者没有共享代码或依赖，只通过 gRPC 端口通信；本仓库不依赖 `lens-core` 的任何源码，可以独立安装、构建、部署到任意机器。
+`lens-remote-executor` 是 [Lens Harness](https://github.com/LensAgent/lens-core) 的 Executor 服务：一个独立的 gRPC 进程，承担文件和终端 Capability 的唯一校验边界。它是 `lens-core`（Kernel/Server）的运行时对端，两者没有共享代码或依赖，只通过 gRPC 端口通信；本仓库不依赖 `lens-core` 的任何源码，可以独立安装、构建、部署到任意机器。
 
 > **状态：v1 实现基线。** 当前执行行为以项目源码、`proto/executor.proto`、配置和可复核运行结果为准。`lens-core` 仓库的 `docs/architecture/` 记录端到端设计意图，不是本仓库的执行基线。
 
@@ -11,11 +11,11 @@
 `lens-core` 作为 gRPC 客户端连接本服务监听的端口。两个仓库各自独立版本化、独立部署：
 
 - `proto/executor.proto` 是本仓库分发的 gRPC 契约副本；`lens-core` 侧维护另一份独立副本（`core/proto/executor.proto`）。**两份副本目前靠人工保持一致**——修改本仓库的 RPC 契约（新增/修改 message 或 rpc）时，必须同步修改 `lens-core` 侧的副本，否则两边的 Protobuf 定义会漂移而没有自动检测。之前当两者同处一个仓库时有 CI 的 `proto-drift` job 做字节级比对；拆分后暂时没有跨仓库的等价机制。
-- `src/execution/process.ts`（本仓库的终端/Git 子进程运行器）与 `lens-core` 的 `core/src/execution/lsp-process.ts`（LSP 子进程管理）是两份独立维护、不共享文件的实现，历史上源自同一段代码但已经按各自需求分别演化。
+- `src/execution/process.ts`（本仓库的终端子进程运行器）与 `lens-core` 的 `core/src/execution/lsp-process.ts`（LSP 子进程管理）是两份独立维护、不共享文件的实现，历史上源自同一段代码但已经按各自需求分别演化。
 
 ## 开发与运行
 
-要求 Node.js 24 或更高版本，以及 PATH 上可用的 `git`（≥ 2.29 可启用 SHA-256 对象格式，更低版本自动回退到默认格式）。`git` 是运行前置条件，不只是 `GitRun` 的依赖：`WriteFile`/`EditFile` 的文件历史存在一个由本服务独占的 Git 对象库中，无法记录历史的写入会直接失败，而不是静默产生一个不可 revert 的改动。v1 声明支持 Windows、Linux 和 macOS；当前验收目标为 Windows 11 x64、Linux x64、macOS `darwin-x64` 和 `darwin-arm64`。
+要求 Node.js 24 或更高版本，以及 PATH 上可用的 `git`（≥ 2.29 可启用 SHA-256 对象格式，更低版本自动回退到默认格式）。`git` 是运行前置条件：`EditFile`/`PatchFile` 的文件历史存在一个由本服务独占的 Git 对象库中，无法记录历史的写入会直接失败，而不是静默产生一个不可 revert 的改动。v1 声明支持 Windows、Linux 和 macOS；当前验收目标为 Windows 11 x64、Linux x64、macOS `darwin-x64` 和 `darwin-arm64`。
 
 ```bash
 node scripts/secret-scan.mjs   # 零依赖，扫描整仓
@@ -49,18 +49,18 @@ EXECUTOR_ALLOWED_PARENT_DIR=/srv/workspaces node dist/main.js
 
 ## Capability 与校验边界
 
-本服务通过 gRPC 暴露以下能力：`Health`、`ReadFile`、`WriteFile`、`EditFile`、`RevertCall`、`DescribeCallHistory`、`DeleteCallHistory`、`Glob`、`Grep`、`BrowseProject`、`RunCommand`、`GitRun`、`InternetSearch`、`ListAllowedParent`、`ValidateWorkspacePaths`、`OpenInFileManager`、`ChooseWorkspaceFolder`（完整契约见 [`proto/executor.proto`](./proto/executor.proto)）。
+本服务通过 gRPC 暴露以下能力：`Health`、`Identity`、`Shutdown`、`ReadFile`、`ViewImage`、`EditFile`、`PatchFile`、`RevertCall`、`DescribeCallHistory`、`DeleteCallHistory`、`Glob`、`Grep`、`BrowseProject`、`RunCommand`、`ListAllowedParent`、`ValidateWorkspacePaths`、`OpenInFileManager`、`ChooseWorkspaceFolder`（完整契约见 [`proto/executor.proto`](./proto/executor.proto)）。
 
-- `ReadFile`/`WriteFile`/`EditFile`/`RevertCall`/`DescribeCallHistory`/`Glob`/`Grep`/`BrowseProject` 通过 `src/filesystem.ts` 的 `WorkspaceFiles` 做路径校验：目标路径必须落在调用方声明的 Workspace 根目录之内（除非请求显式传入 `full_access=true`，此时跳过 Workspace 边界检查，但仍限制在 `EXECUTOR_ALLOWED_PARENT_DIR` 之内）。
-- `RunCommand`/`GitRun` **不提供 OS 级沙箱**：命令本身可以是任意可执行文件（包括 `bash`/`pwsh`/`sh` 等解释器），一旦启动，其行为完全由该命令自身决定，不受 Workspace 边界约束——校验只发生在命令的起始 `cwd` 上。生产部署必须把这当作等同于该 OS 账户完整文件系统权限的信任边界，不能把 Workspace 校验当作强隔离。
-- `WriteFile`/`EditFile` 必须带 `workspace_id` 和 `call_id`：本服务在写盘**之前**把修改前后的精确字节记进自己的文件历史（`src/history.ts`），写盘后再确认该记录。修改前后的内容不回传给 `lens-core`，`lens-core` 也不保存文件字节或对象 id。中途崩溃会留下一条 `PREPARED` 记录；因为两侧对象 id 都已记下，事后哈希磁盘内容即可判定写入是否落盘（`COMMITTED`/`ABORTED`），两者都不匹配则记为 `UNKNOWN` 且默认不可 revert，本服务不会自动重试。
+- `ReadFile`/`EditFile`/`PatchFile`/`RevertCall`/`DescribeCallHistory`/`Glob`/`Grep`/`BrowseProject` 通过 `src/filesystem.ts` 的 `WorkspaceFiles` 做路径校验。普通访问的 Workspace 根目录必须位于允许父目录内，目标必须落在这些根目录内；`full_access=true` 明确放开这些文件路径边界，调用方仍须授权该访问。
+- `RunCommand` **不提供 OS 级沙箱**：命令本身可以是任意可执行文件（包括 `bash`/`pwsh`/`sh` 等解释器），一旦启动，其行为完全由该命令自身决定，不受 Workspace 边界约束——校验只发生在命令的起始 `cwd` 上。生产部署必须把这当作等同于该 OS 账户完整文件系统权限的信任边界，不能把 Workspace 校验当作强隔离。
+- `EditFile`/`PatchFile` 必须带 `workspace_id` 和 `call_id`：本服务在写盘**之前**把修改前后的精确字节记进自己的文件历史（`src/history.ts`），写盘后再确认该记录。修改前后的内容不回传给 `lens-core`，`lens-core` 也不保存文件字节或对象 id。中途崩溃会留下一条 `PREPARED` 记录；因为两侧对象 id 都已记下，事后哈希磁盘内容即可判定写入是否落盘（`COMMITTED`/`ABORTED`），两者都不匹配则记为 `UNKNOWN` 且默认不可 revert，本服务不会自动重试。
 - `RevertCall` 按本服务自己的 per-Workspace `sequence` 逆序还原，先对涉及的每个路径做完整 preflight：磁盘上的内容必须仍然是该 Call 写下的那份。任何一处不符就返回 `conflicts` 且**什么都不写**，除非显式传 `force=true`。因此"文件在这之后被别人改过"或"调用方漏掉了链条中间的某个 Call"都会得到拒绝，而不是被覆盖。revert 自身也作为一次变更被记录，所以 revert 可以被 revert。冲突原因有 `content_changed`、`unresolved`、`missing_record`、`outside_workspace` 四种；`force` 只豁免前两种，**永不豁免 `outside_workspace`**——那是 Workspace 边界，不是内容分歧。
 - `DescribeCallHistory` 回答"现在执行 `RevertCall` 会发生什么"，跑的是同一套模拟但不写任何东西（`PREPARED` 的判定只计算不落盘），因此可以被反复轮询。它的结论是快照：任何后续写入都能让它失效，`RevertCall` 因此总会自己重新模拟。
 - `DeleteCallHistory` 删掉这些 Call 的 ref 并跑一次 `git gc --prune=now`。历史只在调用方显式要求时回收，本服务不自己按时间或体积过期。
-- `WriteFile`/`EditFile` 按 `(workspace_id, call_id, 请求摘要)` 幂等：响应丢失后重发同一个 Call 会直接返回当时记录的响应，不会再写一次文件——`edit_file` 的重试因此不会以 "old_string was not found" 失败。第一次尝试仍在执行时到达的重复请求会被折叠到同一次执行上。同一个 `call_id` 配上不同的参数会被拒绝，也不会与并发的另一份参数互相返回对方的答案。
+- `EditFile`/`PatchFile` 按 `(workspace_id, call_id, 请求摘要)` 幂等：响应丢失后重发同一个 Call 会直接返回当时记录的响应，不会再写一次文件——`edit_file` 的重试因此不会以 "old_string was not found" 失败。第一次尝试仍在执行时到达的重复请求会被折叠到同一次执行上。同一个 `call_id` 配上不同的参数会被拒绝，也不会与并发的另一份参数互相返回对方的答案。
 - 写入目标是 realpath 解析后的真实路径：通过 symlink 或目录别名写入会落在真实文件上、不会把链接替换成普通文件，同一个文件的不同拼写也只对应一条历史。同一文件的整段读—记录—写由一把按真实路径的锁串行化，`RevertCall` 也在取 Workspace 锁之前锁住它要写的全部文件，因此并发写与 revert 不会交错，也不会记录出互相矛盾的历史链。
 - 正式 ref 只通过 compare-and-swap 移动（先写 `refs/lens/staging/`，再用一次原子的 `update-ref` 批次），所以即使进程锁失效或有人在仓库外动过手，也不会发生丢失更新。
-- `RunCommand`/`GitRun` 不记录这类信息——它们能触达的文件范围不确定，`lens-core` 不为其提供 revert。允许 `git` 作为依赖并不改变这一点：要知道任意命令碰过哪些文件仍然需要工作树扫描或更强的 OS 级追踪。
+- `RunCommand` 不记录这类信息——它能触达的文件范围不确定，`lens-core` 不为其提供 revert。允许 `git` 作为依赖并不改变这一点：要知道任意命令碰过哪些文件仍然需要工作树扫描或更强的 OS 级追踪。
 
 ## Access
 
@@ -84,7 +84,7 @@ Shutdown  -> { status: "stopping", ... }，随后进程退出
 
 `Shutdown` 只接受 loopback 调用方，其余返回 `PERMISSION_DENIED`：监听地址可能在 LAN 上，而该 RPC 不受 pair 文件保护，未加限制就等于一个任何人可触发的远程停止。`SIGINT`/`SIGTERM` 仍然可用于交互式终端，但不是对外声明的停止机制。
 
-`software_version` 和 `protocols` 的唯一来源是 `package.json`（顶层 `version` 与 `lens` 段），因此管理程序在进程未运行时也能读到同样的值。`core-executor-rpc` 当前为 `4`，必须与 `lens-core` 声明的整数严格相等；本次新增这两个 RPC 时从 `3` 递增，因此该整数也是管理程序判断"这个 Executor 是否支持 Shutdown"的依据。
+`software_version` 和 `protocols` 的唯一来源是 `package.json`（顶层 `version` 与 `lens` 段），因此管理程序在进程未运行时也能读到同样的值。`core-executor-rpc` 当前为 `8`，必须与 `lens-core` 声明的整数严格相等；Core 和 Executor 需要同时更新到匹配的协议版本。
 
 ## 许可证
 
