@@ -21,6 +21,12 @@ export default defineConfig(
     }
   },
   {
+    // `describe` and `it` from node:test return promises that are not meant to be awaited; the runner owns them.
+    // Flagging every one says nothing about the tests and would be silenced with `void` noise on every line.
+    files: ['src/**/*.test.ts'],
+    rules: { '@typescript-eslint/no-floating-promises': 'off' }
+  },
+  {
     files: ['scripts/**/*.mjs'],
     extends: [tseslint.configs.disableTypeChecked],
     languageOptions: {

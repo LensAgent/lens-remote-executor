@@ -1,6 +1,6 @@
 {
   "name": "@lensagent/executor",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "description": "Lens Harness Executor: the validation boundary for file and terminal Capabilities.",
   "license": "MIT",
   "repository": {
@@ -35,7 +35,8 @@
     "start": "node dist/main.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "eslint .",
-    "secret-scan": "node scripts/secret-scan.mjs"
+    "secret-scan": "node scripts/secret-scan.mjs",
+    "test": "node --test \"src/**/*.test.ts\""
   },
   "dependencies": {
     "@grpc/grpc-js": "1.14.4",
