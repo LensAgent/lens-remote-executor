@@ -2,12 +2,13 @@
 import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
-import { dirname, isAbsolute, resolve } from 'node:path'
+import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as grpc from '@grpc/grpc-js'
 import * as protoLoader from '@grpc/proto-loader'
 import { componentIdentity } from './identity.js'
 import { WorkspaceFiles, writeAtomic, type PlannedChange } from './filesystem.js'
+import { FileOperationError, fileError, type FileEdit } from './file-edits.js'
 // A detached Executor outlives the program that started it and must not depend on that program's
 // stdio pipes. Once the read end of an inherited stdout pipe closes, the next write raises EPIPE
 // asynchronously as a stream `error` event -- try/catch around the write never sees it, and the
@@ -56,7 +57,7 @@ const address = `${host}:${process.env.EXECUTOR_PORT ?? '50051'}`
 const allowedParent = resolve(process.env.EXECUTOR_ALLOWED_PARENT_DIR ?? process.cwd())
 const files = new WorkspaceFiles(allowedParent)
 // The Executor owns the file history, so it owns persistent state. Requires `git` on PATH: a
-// write_file/edit_file whose change cannot be recorded fails instead of silently producing an
+// edit_file/patch_file whose change cannot be recorded fails instead of silently producing an
 // unrevertable change.
 const stateDir = resolve(process.env.EXECUTOR_STATE_DIR ?? 'executor-state')
 const history = new FileHistory(stateDir)
@@ -73,7 +74,7 @@ const access = await ExecutorAccess.load(resolve(process.env.EXECUTOR_PAIR_PATH 
 if (!loopback(host) && process.env.EXECUTOR_TLS_ENABLED !== 'true') throw new Error('TLS is required when the Executor listens outside loopback.')
 
 // Set explicitly instead of inheriting @grpc/grpc-js's 4 MiB receive default: that default is what
-// bounds write_file content, and it should be a decision rather than a library constant. Keep this
+  // bounds file-edit content, and it should be a decision rather than a library constant. Keep this
 // in step with the same constant in lens-core's src/adapters/executor.ts.
 const maxMessageBytes = 16 * 1024 * 1024
 let stopping = false
@@ -110,28 +111,32 @@ server.addService(loaded.lens.executor.v1.Executor.service, {
     })
   })),
   viewImage: unary(async (request) => files.viewImage(strings(request.workspace_paths), string(request.path), request.full_access === true)),
-  writeFile: unary(async (request) => {
-    const digest = requestDigest(['writeFile', strings(request.workspace_paths), string(request.path), text(request.content), request.full_access === true])
+  editFile: unary(async (request, signal) => {
+    const edits = fileEdits(request.edits, string(request.path))
+    const content = Object.hasOwn(request, 'content') ? text(request.content) : undefined
+    const digest = requestDigest(['editFile', strings(request.workspace_paths), string(request.path), string(request.operation),
+      JSON.stringify([content ?? null, edits]), request.full_access === true])
     return history.once(string(request.workspace_id), string(request.call_id), digest, async () => {
       const replayed = await history.replay(string(request.workspace_id), string(request.call_id), digest)
       if (replayed !== null) return replayed
-      // Resolved before the lock is taken so the key is the real file, not the spelling in the request.
       const target = await files.canonical(strings(request.workspace_paths), string(request.path), request.full_access === true)
       return history.serialize(target, async () => {
-        const planned = await files.planWrite(strings(request.workspace_paths), string(request.path), text(request.content), request.full_access === true)
-        return apply(request, planned, digest, { relative_path: planned.path, bytes: planned.after.byteLength })
+        signal.throwIfAborted()
+        const planned = await files.planEdit(strings(request.workspace_paths), string(request.path), string(request.operation), content, edits, request.full_access === true)
+        return apply(request, planned, digest, mutationReceipt(request, planned), signal)
       })
     })
   }),
-  editFile: unary(async (request) => {
-    const digest = requestDigest(['editFile', strings(request.workspace_paths), string(request.path), string(request.old_string), text(request.new_string), request.replace_all === true, request.full_access === true])
+  patchFile: unary(async (request, signal) => {
+    const digest = requestDigest(['patchFile', strings(request.workspace_paths), string(request.path), string(request.patch), request.full_access === true])
     return history.once(string(request.workspace_id), string(request.call_id), digest, async () => {
       const replayed = await history.replay(string(request.workspace_id), string(request.call_id), digest)
       if (replayed !== null) return replayed
       const target = await files.canonical(strings(request.workspace_paths), string(request.path), request.full_access === true)
       return history.serialize(target, async () => {
-        const planned = await files.planEdit(strings(request.workspace_paths), string(request.path), string(request.old_string), text(request.new_string), request.replace_all === true, request.full_access === true)
-        return apply(request, planned, digest, { relative_path: planned.path, replacements: planned.replacements, bytes: planned.after.byteLength })
+        signal.throwIfAborted()
+        const planned = await files.planPatch(strings(request.workspace_paths), string(request.path), string(request.patch), request.full_access === true)
+        return apply(request, planned, digest, mutationReceipt(request, planned), signal)
       })
     })
   }),
@@ -171,9 +176,7 @@ server.addService(loaded.lens.executor.v1.Executor.service, {
     const result = await files.browse(strings(request.workspace_paths), optionalString(request.path) ?? '.', request.full_access === true)
     return { relative_path: result.path, entries: result.entries.map((entry) => ({ name: entry.name, is_directory: entry.isDirectory })) }
   }),
-  runCommand: unary(async (request, signal) => processResponse(await command(request, signal, false))),
-  gitRun: unary(async (request, signal) => processResponse(await command(request, signal, true))),
-  internetSearch: unary(async (request, signal) => internetSearch(string(request.query), positive(request.max_results, 5), signal)),
+  runCommand: unary(async (request, signal) => processResponse(await command(request, signal))),
   listAllowedParent: unary(async (request) => {
     const result = await files.browseParent(optionalString(request.path) ?? '.')
     return { allowed_parent_dir: result.parent, relative_path: result.path, entries: result.entries.filter((entry) => entry.isDirectory).map((entry) => ({ name: entry.name, is_directory: true })) }
@@ -292,7 +295,8 @@ function unary(handler: (request: ObjectValue, signal: AbortSignal) => Promise<O
 // The reply is stored with the record so a retry that lost the response replays it (FileHistory.replay,
 // which callers must consult *before* planning: planEdit on a retry would fail with "old_string was
 // not found" because the first attempt already applied it).
-async function apply(request: ObjectValue, planned: PlannedChange, digest: string, reply: ReplyValue): Promise<ReplyValue> {
+async function apply(request: ObjectValue, planned: PlannedChange, digest: string, reply: ReplyValue, signal: AbortSignal): Promise<ReplyValue> {
+  signal.throwIfAborted()
   const record = await history.prepare(string(request.workspace_id), string(request.call_id), [{
     absolutePath: planned.path,
     rootPath: planned.root,
@@ -300,13 +304,32 @@ async function apply(request: ObjectValue, planned: PlannedChange, digest: strin
     after: planned.after
   }], { digest, reply })
   try {
-    await writeAtomic(planned.path, planned.after)
+    signal.throwIfAborted()
+    if (reply.changed === true) await writeAtomic(planned.path, planned.after, planned.before === null)
   } catch (error) {
     await history.markAborted(record)
     throw error
   }
   await history.markCommitted(record)
   return reply
+}
+
+function mutationReceipt(request: ObjectValue, planned: PlannedChange): ReplyValue {
+  const changed = planned.before === null || !planned.before.equals(planned.after)
+  return { path: string(request.path), changed, units_applied: planned.unitsApplied, bytes_written: changed ? planned.after.byteLength : 0 }
+}
+
+function fileEdits(value: unknown, path: string): readonly FileEdit[] {
+  if (value === undefined) return []
+  if (!Array.isArray(value)) fileError('EDIT_INVALID', path, 'edits must be an array.')
+  return value.map((entry: unknown, edit_index) => {
+    if (typeof entry !== 'object' || entry === null || !('old_string' in entry) || typeof entry.old_string !== 'string'
+      || !('new_string' in entry) || typeof entry.new_string !== 'string'
+      || ('replace_all' in entry && typeof entry.replace_all !== 'boolean')) {
+      fileError('EDIT_INVALID', path, 'Each edit requires old_string and new_string text.', { edit_index })
+    }
+    return { old_string: entry.old_string, new_string: entry.new_string, replace_all: 'replace_all' in entry && entry.replace_all === true }
+  })
 }
 
 // Identifies the request that produced a change record. A retry of the same Call must produce the
@@ -359,61 +382,20 @@ async function grep(request: ObjectValue, signal: AbortSignal): Promise<ObjectVa
   return { matches, count: matches.length, truncated }
 }
 
-async function command(request: ObjectValue, signal: AbortSignal, git: boolean): ReturnType<typeof runProcess> {
+async function command(request: ObjectValue, signal: AbortSignal): ReturnType<typeof runProcess> {
   const roots = (await files.validateRoots(strings(request.workspace_paths))).paths
   const fullAccess = request.full_access === true
   const cwd = await files.existing(roots, optionalString(request.cwd) ?? '.', fullAccess)
   const args = strings(request.args)
-  if (git) await validateGitPaths(roots, cwd, args, fullAccess)
   return runProcess(
-    git ? 'git' : string(request.command),
+    string(request.command),
     args,
     cwd,
     positive(request.timeout_ms, 120000),
     positive(request.output_limit_bytes, 1048576),
     signal,
-    git ? {} : stringRecord(request.env)
+    stringRecord(request.env)
   )
-}
-
-async function validateGitPaths(roots: readonly string[], cwd: string, args: readonly string[], fullAccess: boolean): Promise<void> {
-  const pathOptions = new Set(['-C', '--git-dir', '--work-tree', '--file', '--separate-git-dir'])
-  const positional: string[] = []
-  let subcommand: string | undefined
-  for (let index = 0; index < args.length; index += 1) {
-    const argument = args[index]
-    if (argument === undefined) continue
-    const direct = pathOptions.has(argument) ? args[index + 1] : undefined
-    const inline = [...pathOptions].find((option) => option.startsWith('--') && argument.startsWith(`${option}=`))
-    const value = direct ?? (inline === undefined ? undefined : argument.slice(inline.length + 1))
-    if (value !== undefined) {
-      await files.target(roots, isAbsolute(value) ? value : resolve(cwd, value), fullAccess)
-      if (direct !== undefined) index += 1
-      continue
-    }
-    if (subcommand === undefined && !argument.startsWith('-')) subcommand = argument
-    else if (subcommand !== undefined && !argument.startsWith('-')) positional.push(argument)
-  }
-  if (subcommand === undefined || !gitCommands.has(subcommand)) throw new Error(`git subcommand '${subcommand ?? ''}' is not allowed.`)
-  const target = subcommand === 'init' ? positional[0] : subcommand === 'clone' ? positional[1] : subcommand === 'worktree' && positional[0] === 'add' ? positional[1] : undefined
-  if (target !== undefined) await files.target(roots, isAbsolute(target) ? target : resolve(cwd, target), fullAccess)
-}
-
-const gitCommands = new Set(['status', 'diff', 'log', 'show', 'branch', 'add', 'commit', 'checkout', 'switch', 'restore', 'stash', 'remote', 'fetch', 'pull', 'push', 'tag', 'reset', 'rev-parse', 'ls-files', 'blame', 'init', 'clone', 'config', 'worktree'])
-
-async function internetSearch(query: string, limit: number, signal: AbortSignal): Promise<ObjectValue> {
-  const apiKey = process.env.SEARCH_API_KEY
-  if (apiKey === undefined || apiKey.length === 0) throw serviceError('Internet search is not configured.', grpc.status.FAILED_PRECONDITION)
-  const url = new URL('https://api.search.brave.com/res/v1/web/search')
-  url.searchParams.set('q', query)
-  url.searchParams.set('count', String(Math.min(limit, 20)))
-  const response = await fetch(url, { signal, headers: { Accept: 'application/json', 'X-Subscription-Token': apiKey } })
-  if (!response.ok) throw serviceError(`Search returned HTTP ${response.status}.`, grpc.status.UNAVAILABLE)
-  const body = await response.json() as { web?: { results?: readonly { title?: string; url?: string; description?: string }[] } }
-  return {
-    provider: 'brave',
-    results: (body.web?.results ?? []).slice(0, limit).map((entry) => ({ title: entry.title ?? '', url: entry.url ?? '', snippet: entry.description ?? '' }))
-  }
 }
 
 function processResponse(result: Awaited<ReturnType<typeof runProcess>>): ObjectValue {
@@ -558,6 +540,7 @@ function serviceError(message: string, code: grpc.status): grpc.ServiceError {
 }
 
 function asServiceError(error: unknown, fallback: grpc.status): grpc.ServiceError {
+  if (error instanceof FileOperationError) return serviceError(JSON.stringify(error.details), fallback)
   return typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'number'
     ? error as grpc.ServiceError
     : serviceError(error instanceof Error ? error.message : String(error), fallback)

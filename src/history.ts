@@ -47,7 +47,7 @@ export interface ChangeRecord {
   readonly createdAt: string
   readonly files: readonly FileChange[]
   // Digest of the request that produced this record, and the response that was sent for it. Together
-  // they make a retried WriteFile/EditFile idempotent: the same Call id with the same digest replays
+  // they make a retried EditFile/PatchFile idempotent: the same Call id with the same digest replays
   // the recorded reply instead of touching the file again. Empty/null on records written before this
   // was recorded, which simply disables the replay path for them.
   readonly requestDigest: string

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
-import { chmod, mkdir, open, readFile, readdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { chmod, link, lstat, mkdir, open, readdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
+import { checkTextSize, contextualPatch, fileError, fileTextLimit, literalEdits, type FileEdit } from './file-edits.js'
 
 export interface FileEntry {
   readonly name: string
@@ -18,7 +19,7 @@ export interface PlannedChange {
   // null when the file does not exist yet.
   readonly before: Buffer | null
   readonly after: Buffer
-  readonly replacements: number
+  readonly unitsApplied: number
 }
 
 export class WorkspaceFiles {
@@ -54,7 +55,7 @@ export class WorkspaceFiles {
 
   async read(paths: readonly string[], path: string, fullAccess: boolean, maxBytes = 1048576,
     options: { readonly startLine?: number; readonly maxLines?: number; readonly offset?: number; readonly textOnly?: boolean; readonly signal?: AbortSignal } = {}
-  ): Promise<{ readonly content: string; readonly truncated: boolean; readonly offset: number; readonly next_offset: number; readonly eof: boolean; readonly size_bytes: number }> {
+  ): Promise<{ readonly content: string; readonly truncated: boolean; readonly offset: number; readonly next_offset: number; readonly eof: boolean; readonly size_bytes: number; readonly kind: string; readonly total_entries: number }> {
     const startLine = options.startLine ?? 1
     const maxLines = options.maxLines ?? Number.MAX_SAFE_INTEGER
     let position = options.offset ?? 0
@@ -63,7 +64,9 @@ export class WorkspaceFiles {
     if (!Number.isSafeInteger(position) || position < 0) throw new Error('offset must be a non-negative safe integer.')
     if (position !== 0 && startLine !== 1) throw new Error('Use start_line or offset, not both.')
     options.signal?.throwIfAborted()
-    const handle = await open(await this.existing(paths, path, fullAccess), 'r')
+    const target = await this.existing(paths, path, fullAccess)
+    if ((await stat(target)).isDirectory()) return readDirectory(target, position, startLine, maxLines, maxBytes, options.signal)
+    const handle = await open(target, 'r')
     try {
       const info = await handle.stat()
       if (!info.isFile()) throw new Error('Read path must be a regular file.')
@@ -102,7 +105,7 @@ export class WorkspaceFiles {
       const bytes = buffer.subarray(0, end)
       const content = options.textOnly ? utf8Text(bytes) : bytes.toString('utf8')
       const eof = end === length
-      return { content, truncated: !eof, offset: position, next_offset: position + end, eof, size_bytes: info.size }
+      return { content, truncated: !eof, offset: position, next_offset: position + end, eof, size_bytes: info.size, kind: 'file', total_entries: 0 }
     } finally {
       await handle.close()
     }
@@ -138,36 +141,30 @@ export class WorkspaceFiles {
   // Returns the change to be made instead of making it: the caller records the exact before/after
   // bytes in the file history first, because after the write the before bytes are unrecoverable.
   // `before` is the raw bytes so history can restore the exact original file.
-  async planWrite(paths: readonly string[], path: string, content: string, fullAccess: boolean): Promise<PlannedChange> {
-    const target = await this.target(paths, path, fullAccess)
-    await mkdir(dirname(target), { recursive: true })
-    const confirmed = await this.canonical(paths, path, fullAccess)
-    return {
-      path: confirmed,
-      root: await this.root(paths, confirmed, fullAccess),
-      before: await readIfExists(confirmed),
-      after: Buffer.from(content, 'utf8'),
-      replacements: 0
+  async planEdit(paths: readonly string[], path: string, operation: string, content: string | undefined, edits: readonly FileEdit[], fullAccess: boolean): Promise<PlannedChange> {
+    if (!['create', 'edit', 'rewrite'].includes(operation)) fileError('EDIT_INVALID', path, 'operation must be create, edit, or rewrite.')
+    if (operation === 'edit' ? content !== undefined || edits.length === 0 || edits.length > 128 : content === undefined || edits.length !== 0) {
+      fileError('EDIT_INVALID', path, 'create/rewrite require content and omit edits; edit requires 1..128 edits and omits content.')
     }
+    checkTextSize(path, content === undefined ? edits.reduce((size, edit) => size + Buffer.byteLength(edit.old_string) + Buffer.byteLength(edit.new_string), 0) : Buffer.byteLength(content))
+    const target = await this.canonical(paths, path, fullAccess)
+    let before: Buffer | null = null
+    if (operation === 'create') {
+      const exists = await lstat(target).then(() => true, (error: unknown) => { if (!missing(error)) throw error; return false })
+      if (exists) fileError('FILE_ALREADY_EXISTS', path, 'create requires a target that does not exist.')
+    } else before = await editableBytes(target, path)
+    const after = operation === 'edit'
+      ? Buffer.from(literalEdits(path, fileText(before ?? Buffer.alloc(0), path), edits))
+      : Buffer.from(content ?? '', 'utf8')
+    return { path: target, root: await this.root(paths, target, fullAccess), before, after, unitsApplied: operation === 'edit' ? edits.length : 1 }
   }
 
-  async planEdit(paths: readonly string[], path: string, oldText: string, newText: string, replaceAll: boolean, fullAccess: boolean): Promise<PlannedChange> {
-    const target = await this.existing(paths, path, fullAccess)
-    const before = await readFile(target)
-    const source = utf8Text(before)
-    if (oldText.length === 0) throw new Error('old_string must not be empty.')
-    let count = 0
-    for (let at = source.indexOf(oldText); at !== -1; at = source.indexOf(oldText, at + oldText.length)) count += 1
-    if (count === 0) throw new Error('old_string was not found.')
-    if (!replaceAll && count !== 1) throw new Error(`old_string matches ${count} locations. Include more context or set replace_all.`)
-    const updated = replaceAll ? source.replaceAll(oldText, () => newText) : source.replace(oldText, () => newText)
-    return {
-      path: target,
-      root: await this.root(paths, target, fullAccess),
-      before,
-      after: Buffer.from(updated, 'utf8'),
-      replacements: replaceAll ? count : 1
-    }
+  async planPatch(paths: readonly string[], path: string, patch: string, fullAccess: boolean): Promise<PlannedChange> {
+    checkTextSize(path, Buffer.byteLength(patch))
+    const target = await this.canonical(paths, path, fullAccess)
+    const before = await editableBytes(target, path)
+    const updated = contextualPatch(path, fileText(before, path), patch)
+    return { path: target, root: await this.root(paths, target, fullAccess), before, after: Buffer.from(updated.content), unitsApplied: updated.hunks }
   }
 
   // The canonical absolute path a change will land on: resolved through symlinks when the target
@@ -237,14 +234,17 @@ export class WorkspaceFiles {
 // mode is "the write did not happen", not "the file is corrupt". On Windows a rename over a file
 // held open by another process fails, which lands in that same safe case. Callers must have
 // validated the path through WorkspaceFiles first; this function does no containment checking.
-export async function writeAtomic(path: string, bytes: Buffer): Promise<void> {
+export async function writeAtomic(path: string, bytes: Buffer, createOnly = false): Promise<void> {
   await mkdir(dirname(path), { recursive: true })
   const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`
   try {
     const mode = await stat(path).then((info) => info.mode, (error: unknown) => { if (!missing(error)) throw error; return undefined })
     await writeFile(temporary, bytes)
     if (mode !== undefined) await chmod(temporary, mode)
-    await rename(temporary, path)
+    if (createOnly) {
+      await link(temporary, path)
+      await unlink(temporary).catch(() => undefined)
+    } else await rename(temporary, path)
   } catch (error) {
     await unlink(temporary).catch(() => undefined)
     throw error
@@ -313,11 +313,48 @@ function missing(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT'
 }
 
-async function readIfExists(path: string): Promise<Buffer | null> {
+function fileText(bytes: Buffer, path: string): string {
+  try { return utf8Text(bytes) }
+  catch { return fileError('FILE_NOT_TEXT', path, 'Target must be a UTF-8 text file without binary data.') }
+}
+
+async function editableBytes(target: string, path: string): Promise<Buffer> {
+  let handle
+  try { handle = await open(target, 'r') }
+  catch (error) { if (missing(error)) fileError('FILE_NOT_FOUND', path, 'Target file does not exist.'); throw error }
   try {
-    return await readFile(path)
-  } catch (error) {
-    if (missing(error)) return null
-    throw error
+    const info = await handle.stat()
+    if (!info.isFile()) fileError('FILE_NOT_TEXT', path, 'Target must be a regular UTF-8 file.')
+    checkTextSize(path, info.size)
+    const bytes = Buffer.alloc(fileTextLimit + 1)
+    let length = 0
+    while (length < bytes.length) {
+      const read = await handle.read(bytes, length, bytes.length - length, null)
+      if (read.bytesRead === 0) break
+      length += read.bytesRead
+    }
+    checkTextSize(path, length)
+    const content = bytes.subarray(0, length)
+    fileText(content, path)
+    return content
+  } finally { await handle.close() }
+}
+
+async function readDirectory(path: string, offset: number, startLine: number, maxLines: number, maxBytes: number, signal?: AbortSignal) {
+  signal?.throwIfAborted()
+  const names = (await readdir(path, { withFileTypes: true })).map(entry => entry.name + (entry.isDirectory() ? '/' : '')).sort()
+  const bytes = Buffer.from(names.map(name => `${name}\n`).join(''))
+  signal?.throwIfAborted()
+  if (offset > bytes.length) throw new Error('offset is beyond the end of the directory listing.')
+  if (startLine > 1) {
+    let line = 1
+    while (offset < bytes.length && line < startLine) { if (bytes[offset] === 10) line += 1; offset += 1 }
   }
+  let end = Math.min(bytes.length, offset + maxBytes)
+  let lines = 0
+  for (let index = offset; index < end; index += 1) { if (bytes[index] === 10 && ++lines === maxLines) { end = index + 1; break } }
+  while (end < bytes.length && end > offset && ((bytes[end] ?? 0) & 0xc0) === 0x80) end -= 1
+  const content = utf8Text(bytes.subarray(offset, end))
+  return { content, truncated: end < bytes.length, offset, next_offset: end, eof: end === bytes.length,
+    size_bytes: bytes.length, kind: 'directory', total_entries: names.length }
 }
