@@ -8,6 +8,10 @@ export interface FileEntry {
   readonly isDirectory: boolean
 }
 
+export class ResourceBoundaryError extends Error {
+  readonly reasonCode = 'RESOURCE_OUTSIDE_WORKSPACE'
+}
+
 export interface WalkedFile {
   readonly absolutePath: string
   readonly relativePath: string
@@ -35,7 +39,7 @@ export class WorkspaceFiles {
     let created = false
     for (const value of paths) {
       const candidate = resolve(isAbsolute(value) ? value : resolve(parent, value))
-      if (!inside(parent, candidate)) throw new Error('Workspace path is outside the allowed parent.')
+      if (!inside(parent, candidate)) throw new ResourceBoundaryError('Workspace path is outside the allowed parent.')
       if (createIfMissing) {
         try {
           await stat(candidate)
@@ -46,7 +50,8 @@ export class WorkspaceFiles {
         }
       }
       const root = await realpath(candidate)
-      if (!inside(parent, root) || !(await stat(root)).isDirectory()) throw new Error('Workspace path is invalid.')
+      if (!inside(parent, root)) throw new ResourceBoundaryError('Workspace path is outside the allowed parent.')
+      if (!(await stat(root)).isDirectory()) throw new Error('Workspace path is invalid.')
       roots.push(root)
     }
     if (roots.length === 0) throw new Error('At least one Workspace path is required.')
@@ -199,14 +204,15 @@ export class WorkspaceFiles {
   async browseParent(path: string): Promise<{ readonly parent: string; readonly path: string; readonly entries: readonly FileEntry[] }> {
     const parent = await this.#parent
     const target = await realpath(resolve(parent, path || '.'))
-    if (!inside(parent, target) || !(await stat(target)).isDirectory()) throw new Error('Browse path is outside the allowed parent.')
+    if (!inside(parent, target)) throw new ResourceBoundaryError('Browse path is outside the allowed parent.')
+    if (!(await stat(target)).isDirectory()) throw new Error('Browse path is not a directory.')
     return { parent, path: relative(parent, target).replaceAll(sep, '/'), entries: await entries(target) }
   }
 
   async *walk(paths: readonly string[], path: string, includeHidden: boolean, fullAccess: boolean): AsyncGenerator<WalkedFile> {
     const roots = fullAccess && isAbsolute(path) ? [resolve(path)] : (await this.validateRoots(paths)).paths
     const selected = !fullAccess && isAbsolute(path) ? roots.filter((root) => inside(root, resolve(path))) : roots
-    if (selected.length === 0) throw new Error('Path escapes the Workspace.')
+    if (selected.length === 0) throw new ResourceBoundaryError('Path escapes the Workspace.')
     for (const root of selected) {
       const start = await this.existing([root], path || '.', fullAccess)
       if (!fullAccess && !inside(root, start)) continue
@@ -217,7 +223,7 @@ export class WorkspaceFiles {
   async existing(paths: readonly string[], path: string, fullAccess = false): Promise<string> {
     const roots = fullAccess ? await rootsForFullAccess(paths) : (await this.validateRoots(paths)).paths
     const candidate = await realpath(resolvePath(roots, path))
-    if (!fullAccess && !roots.some((root) => inside(root, candidate))) throw new Error('Path escapes the Workspace.')
+    if (!fullAccess && !roots.some((root) => inside(root, candidate))) throw new ResourceBoundaryError('Path escapes the Workspace.')
     return candidate
   }
 
@@ -225,7 +231,7 @@ export class WorkspaceFiles {
     const roots = fullAccess ? await rootsForFullAccess(paths) : (await this.validateRoots(paths)).paths
     const candidate = resolvePath(roots, path)
     const resolvedParent = await realpath(await nearestExisting(dirname(candidate)))
-    if (!fullAccess && !roots.some((root) => inside(root, resolvedParent))) throw new Error('Path escapes the Workspace.')
+    if (!fullAccess && !roots.some((root) => inside(root, resolvedParent))) throw new ResourceBoundaryError('Path escapes the Workspace.')
     return candidate
   }
 }

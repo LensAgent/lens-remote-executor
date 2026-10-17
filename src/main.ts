@@ -1,15 +1,19 @@
 #!/usr/bin/env node
 import { createHash, randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
-import { readFile, rename, writeFile } from 'node:fs/promises'
+import { readFile, rename, writeFile, mkdir, realpath } from 'node:fs/promises'
 import { basename, dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { watch, type FSWatcher } from 'node:fs'
 import * as grpc from '@grpc/grpc-js'
 import * as protoLoader from '@grpc/proto-loader'
 import { componentIdentity } from './identity.js'
+import { AuditLog } from './audit.js'
+import { queryAudit, AuditQueryError } from './audit-query.js'
 import { loopbackPeer, qualifiesForAutoApproval } from './access-policy.js'
-import { WorkspaceFiles, writeAtomic, type PlannedChange } from './filesystem.js'
+import { WorkspaceFiles, ResourceBoundaryError, writeAtomic, type PlannedChange } from './filesystem.js'
+import { EvidenceStore } from './evidence.js'
+import { BusinessPolicyError, enforceBusinessPolicy, pathsOverlap } from './business-policy.js'
 import { FileOperationError, fileError, type FileEdit } from './file-edits.js'
 // A detached Executor outlives the program that started it and must not depend on that program's
 // stdio pipes. Once the read end of an inherited stdout pipe closes, the next write raises EPIPE
@@ -112,7 +116,7 @@ class ExecutorAccess {
 
     // First contact. `getPeer()` is the transport's own view of the connection and cannot be set by the caller,
     // which is why the decision rests on it rather than on anything in the metadata.
-    const local = qualifiesForAutoApproval(client.kind, peer)
+    const local = process.env.EXECUTOR_BUSINESS_MODE !== 'true' && qualifiesForAutoApproval(client.kind, peer)
     await this.#record(client, local)
     if (local) return
     throw serviceError('Executor client is not verified.', grpc.status.UNAUTHENTICATED)
@@ -222,6 +226,21 @@ const loaded = grpc.loadPackageDefinition(definition) as unknown as {
 const host = process.env.EXECUTOR_HOST ?? '127.0.0.1'
 const address = `${host}:${process.env.EXECUTOR_PORT ?? '50051'}`
 const allowedParent = resolve(process.env.EXECUTOR_ALLOWED_PARENT_DIR ?? process.cwd())
+const businessMode = process.env.EXECUTOR_BUSINESS_MODE === 'true'
+if (process.env.EXECUTOR_BUSINESS_MODE !== undefined && !['true', 'false'].includes(process.env.EXECUTOR_BUSINESS_MODE)) {
+  throw new Error('EXECUTOR_BUSINESS_MODE must be true or false.')
+}
+if (businessMode) {
+  if (process.env.EXECUTOR_AUTO_VERIFY === 'true') throw new Error('Business mode requires client verification.')
+  const parent = await realpath(allowedParent)
+  for (const directory of [process.env.EXECUTOR_AUDIT_DIR ?? 'audit', process.env.EXECUTOR_EVIDENCE_DIR ?? 'evidence',
+    process.env.EXECUTOR_STATE_DIR ?? 'executor-state', dirname(resolve(process.env.EXECUTOR_PAIR_PATH ?? 'config/pair.json'))]) {
+    await mkdir(resolve(directory), { recursive: true })
+    if (pathsOverlap(parent, await realpath(resolve(directory)))) {
+      throw new Error('Business mode requires audit, evidence, history and pairing directories outside the shared-file parent.')
+    }
+  }
+}
 const files = new WorkspaceFiles(allowedParent)
 // The Executor owns the file history, so it owns persistent state. Requires `git` on PATH: a
 // edit_file/patch_file whose change cannot be recorded fails instead of silently producing an
@@ -237,6 +256,9 @@ if (process.env.EXECUTOR_STATE_DIR === undefined) {
   process.stdout.write(`lens-executor file history at ${stateDir} (set EXECUTOR_STATE_DIR to pin it; the default follows the working directory)\n`)
 }
 const access = await ExecutorAccess.load(resolve(process.env.EXECUTOR_PAIR_PATH ?? 'config/pair.json'))
+const auditDirectory = resolve(process.env.EXECUTOR_AUDIT_DIR ?? 'audit')
+const audit = await AuditLog.create(auditDirectory)
+const evidence = new EvidenceStore(resolve(process.env.EXECUTOR_EVIDENCE_DIR ?? 'evidence'))
 
 if (!loopback(host) && process.env.EXECUTOR_TLS_ENABLED !== 'true') throw new Error('TLS is required when the Executor listens outside loopback.')
 
@@ -250,6 +272,20 @@ const server = new grpc.Server({
   'grpc.max_send_message_length': maxMessageBytes
 })
 server.addService(loaded.lens.executor.v1.Executor.service, {
+  queryTaskAudit: unary(async (request, _signal, clientId) => {
+    if (clientId === undefined || access.autoVerify) throw serviceError('Audit queries require a verified declared client.', grpc.status.PERMISSION_DENIED)
+    try {
+      return await queryAudit(auditDirectory, clientId, string(request.project_id), string(request.task_id),
+        range(request.limit, 100, 1, 500), optionalString(request.cursor) ?? '')
+    } catch (error) {
+      if (!(error instanceof AuditQueryError)) throw error
+      const code = error.reason === 'invalid_cursor' ? grpc.status.INVALID_ARGUMENT
+        : error.reason === 'stale_cursor' ? grpc.status.FAILED_PRECONDITION
+          : error.reason === 'integrity' ? grpc.status.DATA_LOSS
+            : error.reason === 'limit' ? grpc.status.RESOURCE_EXHAUSTED : grpc.status.UNAVAILABLE
+      throw serviceError(error.message, code)
+    }
+  }),
   health: unary(() => ({
     status: 'ok',
     allowed_parent_dir: allowedParent,
@@ -385,7 +421,7 @@ function stopGracefully(): void {
   stopping = true
   // The pair-file watcher holds no work open, but closing it keeps the shutdown tidy and symmetrical.
   access.close()
-  server.tryShutdown(() => process.exit(0))
+  server.tryShutdown(() => { void audit.close().then(() => process.exit(0), () => process.exit(1)) })
 }
 
 /**
@@ -423,23 +459,69 @@ function requireLoopbackPeer(peer: string): void {
 }
 
 
-function unary(handler: (request: ObjectValue, signal: AbortSignal) => Promise<ObjectValue> | ObjectValue): (call: UnaryCall, callback: Callback) => void {
+function unary(handler: (request: ObjectValue, signal: AbortSignal, clientId?: string) => Promise<ObjectValue> | ObjectValue): (call: UnaryCall, callback: Callback) => void {
   return (call, callback) => {
     // Awaited rather than checked synchronously: approving a client on first contact writes the pair file, and
     // the handler must not run until that decision has been made.
     void (async () => {
+      const operationId = randomUUID()
+      let claimed: ClaimedClient | null = null
+      try { claimed = claimedClient(call.metadata) } catch { /* Invalid claims remain unauthenticated. */ }
+      const context = Object.fromEntries(['task', 'project', 'workspace', 'agent', 'call'].map(name => {
+        const value = call.metadata.get(`x-lens-${name}-id`)[0]
+        return [`${name}_id`, typeof value === 'string' && /^[A-Za-z0-9:._-]{1,256}$/u.test(value) ? value : null]
+      }))
+      const base = {
+        operation_id: operationId, rpc: call.getPath(), client_reported_context: context,
+        claimed_client_id: claimed?.clientId ?? null, identity_assurance: 'client_declared_pairing',
+        // Do not persist commands, arguments, search patterns, file bodies, environment or error messages.
+        requested_path: typeof call.request.path === 'string' ? call.request.path.slice(0, 4096) : null,
+        full_access_requested: call.request.full_access === true
+      }
+      const record = async (event: Readonly<Record<string, unknown>>): Promise<boolean> => {
+        try { await audit.append({ ...base, ...event }); return true }
+        catch { callback(serviceError('Audit storage is unavailable; operation outcome may be unknown.', grpc.status.UNAVAILABLE), null); return false }
+      }
+      // Health probes are not business operations and would otherwise dominate the log.
+      const audited = !call.getPath().endsWith('/Health')
+      if (audited && !await record({ event_type: 'rpc_started' })) return
       try {
         await access.authorize(call.metadata, call.getPeer())
       } catch (error) {
+        if (audited && !await record({ event_type: 'rpc_rejected', reason_code: 'CLIENT_NOT_VERIFIED', paired_client: false })) return
         callback(asServiceError(error, grpc.status.UNAUTHENTICATED), null)
         return
       }
       const controller = new AbortController()
       call.once('cancelled', () => controller.abort(new Error('RPC cancelled.')))
-      void Promise.resolve(handler(call.request, controller.signal)).then(
-        (response) => callback(null, response),
-        (error: unknown) => callback(asServiceError(error, grpc.status.INVALID_ARGUMENT), null)
-      )
+      try {
+        if (audited && !await record({ event_type: 'rpc_admitted', access_check_passed: true, client_verification_bypassed: access.autoVerify })) return
+        if (businessMode) enforceBusinessPolicy(call.getPath().split('/').at(-1) ?? '', call.request)
+        let response = await handler(call.request, controller.signal, claimed?.clientId)
+        let receipt
+        if (call.getPath().endsWith('/ReadFile')) {
+          const bytes = Buffer.from(text(response.content), 'utf8')
+          receipt = await evidence.capture(bytes, {
+            scope: response.kind === 'directory' ? 'directory_listing' : 'returned_text',
+            offset: Number(response.offset), next_offset: Number(response.next_offset),
+            source_size_bytes: Number(response.size_bytes), complete: response.eof === true && response.offset === 0
+          })
+        } else if (call.getPath().endsWith('/ViewImage')) {
+          const bytes = Buffer.from(text(response.data), 'base64')
+          receipt = await evidence.capture(bytes, {
+            scope: 'returned_image', offset: 0, next_offset: bytes.length,
+            source_size_bytes: bytes.length, complete: true
+          })
+        }
+        if (receipt !== undefined) response = { ...response, evidence: receipt }
+        if (audited && !await record({ event_type: 'rpc_completed', access_check_passed: true, ...(receipt === undefined ? {} : { evidence: receipt }) })) return
+        callback(null, response)
+      } catch (error) {
+        const denied = error instanceof ResourceBoundaryError || error instanceof BusinessPolicyError
+        const failure = asServiceError(error, denied ? grpc.status.PERMISSION_DENIED : grpc.status.INVALID_ARGUMENT)
+        if (audited && !await record({ event_type: denied ? 'resource_denied' : 'rpc_failed', ...(denied ? { reason_code: error.reasonCode } : {}), grpc_code: failure.code, access_check_passed: true, cancelled: controller.signal.aborted })) return
+        callback(failure, null)
+      }
     })()
   }
 }
