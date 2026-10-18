@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { chmod, link, lstat, mkdir, open, readdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
+import { containsDirectory, DirectoryPolicyError } from './directory-policy.js'
 import { checkTextSize, contextualPatch, fileError, fileTextLimit, literalEdits, type FileEdit } from './file-edits.js'
 
 export interface FileEntry {
@@ -29,7 +30,7 @@ export interface PlannedChange {
 export class WorkspaceFiles {
   readonly #parent: Promise<string>
 
-  constructor(readonly allowedParent: string) {
+  constructor(readonly allowedParent: string, readonly allowedDirectories?: readonly string[]) {
     this.#parent = realpath(allowedParent)
   }
 
@@ -51,6 +52,7 @@ export class WorkspaceFiles {
       }
       const root = await realpath(candidate)
       if (!inside(parent, root)) throw new ResourceBoundaryError('Workspace path is outside the allowed parent.')
+      if (this.allowedDirectories && !this.allowedDirectories.some(directory => containsDirectory(directory, root))) throw new DirectoryPolicyError('Workspace is outside this Core client’s authorized directories.')
       if (!(await stat(root)).isDirectory()) throw new Error('Workspace path is invalid.')
       roots.push(root)
     }
@@ -203,7 +205,11 @@ export class WorkspaceFiles {
 
   async browseParent(path: string): Promise<{ readonly parent: string; readonly path: string; readonly entries: readonly FileEntry[] }> {
     const parent = await this.#parent
+    if (this.allowedDirectories && resolve(parent, path || '.') === parent) {
+      return { parent, path: '', entries: this.allowedDirectories.map(directory => ({ name: relative(parent, directory).replaceAll(sep, '/') || '.', isDirectory: true })) }
+    }
     const target = await realpath(resolve(parent, path || '.'))
+    if (this.allowedDirectories && !this.allowedDirectories.some(directory => containsDirectory(directory, target))) throw new DirectoryPolicyError('Directory is not authorized for this Core client.')
     if (!inside(parent, target)) throw new ResourceBoundaryError('Browse path is outside the allowed parent.')
     if (!(await stat(target)).isDirectory()) throw new Error('Browse path is not a directory.')
     return { parent, path: relative(parent, target).replaceAll(sep, '/'), entries: await entries(target) }

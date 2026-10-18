@@ -64,6 +64,35 @@ EXECUTOR_ALLOWED_PARENT_DIR=/srv/workspaces node dist/main.js
 
 ## Access
 
+### Per-Core directory permissions (opt-in, read-only)
+
+For one Core per client, set `EXECUTOR_DIRECTORY_POLICY_PATH` to an administrator-owned JSON file following
+[`config/directory-policy.example.json`](./config/directory-policy.example.json). This is separate from the browser Pair credential.
+Each `clients` entry binds an approved Core `client_id` from the Executor pair file to a `credential_sha256` and absolute `directories`.
+Generate an independent service credential for each Core with Node:
+
+```sh
+node --input-type=module -e "import{randomBytes,createHash}from'node:crypto';const token=randomBytes(32).toString('base64url');console.log('Core credential:',token);console.log('Executor SHA-256:',createHash('sha256').update(token).digest('hex'))"
+```
+
+Store only the token in a private file on that Core. Configure Core `executor.identityPath` and
+`executor.credentialPath` (file path relative to its installation root); restart Core after changing these settings.
+Keep the identity stable, manually approve its Executor pair record, then place its `client_id`, token hash and directories in the policy.
+Do not reuse a browser credential or another Core's service credential. A client must pass both pairing and service-credential checks.
+
+The Executor reloads policy on every RPC; removed grants, replaced token hashes and malformed/missing files deny subsequent operations.
+An in-flight operation keeps its admitted policy snapshot. Setting/unsetting the policy environment variable requires restarting Executor.
+Empty directory lists grant no file access. Workspace roots must be wholly inside a grant; selecting the shared parent does not confer access.
+The parent folder browser returns only the client's grant paths, not other clients' folders.
+Read, image, search and browse operations use canonical Workspace path checks. `full_access`, creation, writes, history access/revert,
+arbitrary commands and OS file dialogs are disabled in this mode. Audit queries retain caller scope.
+Local first-contact autoapproval and `EXECUTOR_AUTO_VERIFY=true` are not allowed in directory-policy mode.
+Audit/evidence/history/pairing/policy directories must be outside `EXECUTOR_ALLOWED_PARENT_DIR`.
+Do not put Core identity or credential files inside shared directories. Non-loopback deployment requires Executor TLS and trusted TLS configuration on Core.
+Secure policy, pairing and credential files with OS permissions; possession of a copied service credential plus its declared identity permits impersonation.
+This is not employee authentication or an OS sandbox: a shared-server administrator can bypass it, concurrent malicious filesystem replacement is not prevented,
+and revocation cannot recall content already returned to a Core or model. No RPC schema changes are required.
+
 - 原生客户端每次请求提交 MAC 和硬件 ID；浏览器提交浏览器指纹。请求头分别对应 `x-lens-client-kind`、`x-lens-client-mac`、`x-lens-hardware-id`、`x-lens-browser-fingerprint`。
 - 未知客户端会被拒绝；已知客户端的验证状态保存在 `config/pair.json`（`EXECUTOR_PAIR_PATH` 可覆盖路径），初始值为 `isVerified=false`，需要手动改为 `true` 才允许访问。
 - `EXECUTOR_AUTO_VERIFY=true` 会跳过上述校验，仅用于受控本地开发。

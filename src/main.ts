@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 import { createHash, randomUUID } from 'node:crypto'
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { DirectoryPolicy, DirectoryPolicyError } from './directory-policy.js'
 import { spawn } from 'node:child_process'
 import { readFile, rename, writeFile, mkdir, realpath } from 'node:fs/promises'
 import { basename, dirname, resolve } from 'node:path'
@@ -116,7 +118,7 @@ class ExecutorAccess {
 
     // First contact. `getPeer()` is the transport's own view of the connection and cannot be set by the caller,
     // which is why the decision rests on it rather than on anything in the metadata.
-    const local = process.env.EXECUTOR_BUSINESS_MODE !== 'true' && qualifiesForAutoApproval(client.kind, peer)
+    const local = process.env.EXECUTOR_BUSINESS_MODE !== 'true' && process.env.EXECUTOR_DIRECTORY_POLICY_PATH === undefined && qualifiesForAutoApproval(client.kind, peer)
     await this.#record(client, local)
     if (local) return
     throw serviceError('Executor client is not verified.', grpc.status.UNAUTHENTICATED)
@@ -227,21 +229,32 @@ const host = process.env.EXECUTOR_HOST ?? '127.0.0.1'
 const address = `${host}:${process.env.EXECUTOR_PORT ?? '50051'}`
 const allowedParent = resolve(process.env.EXECUTOR_ALLOWED_PARENT_DIR ?? process.cwd())
 const businessMode = process.env.EXECUTOR_BUSINESS_MODE === 'true'
+const policyPath = process.env.EXECUTOR_DIRECTORY_POLICY_PATH
+const directoryPolicy = policyPath === undefined ? undefined : await DirectoryPolicy.load(policyPath, allowedParent)
 if (process.env.EXECUTOR_BUSINESS_MODE !== undefined && !['true', 'false'].includes(process.env.EXECUTOR_BUSINESS_MODE)) {
   throw new Error('EXECUTOR_BUSINESS_MODE must be true or false.')
 }
-if (businessMode) {
+if (businessMode || directoryPolicy) {
   if (process.env.EXECUTOR_AUTO_VERIFY === 'true') throw new Error('Business mode requires client verification.')
   const parent = await realpath(allowedParent)
   for (const directory of [process.env.EXECUTOR_AUDIT_DIR ?? 'audit', process.env.EXECUTOR_EVIDENCE_DIR ?? 'evidence',
-    process.env.EXECUTOR_STATE_DIR ?? 'executor-state', dirname(resolve(process.env.EXECUTOR_PAIR_PATH ?? 'config/pair.json'))]) {
+    process.env.EXECUTOR_STATE_DIR ?? 'executor-state', dirname(resolve(process.env.EXECUTOR_PAIR_PATH ?? 'config/pair.json')),
+    ...(policyPath === undefined ? [] : [dirname(resolve(policyPath))])]) {
     await mkdir(resolve(directory), { recursive: true })
     if (pathsOverlap(parent, await realpath(resolve(directory)))) {
       throw new Error('Business mode requires audit, evidence, history and pairing directories outside the shared-file parent.')
     }
   }
 }
-const files = new WorkspaceFiles(allowedParent)
+const fileContext = new AsyncLocalStorage<WorkspaceFiles>()
+const defaultFiles = new WorkspaceFiles(allowedParent)
+const files = new Proxy(defaultFiles, {
+  get(_target, property) {
+    const scoped = fileContext.getStore() ?? defaultFiles
+    const value: unknown = Reflect.get(scoped, property)
+    return typeof value === 'function' ? value.bind(scoped) as unknown : value
+  }
+})
 // The Executor owns the file history, so it owns persistent state. Requires `git` on PATH: a
 // edit_file/patch_file whose change cannot be recorded fails instead of silently producing an
 // unrevertable change.
@@ -473,7 +486,7 @@ function unary(handler: (request: ObjectValue, signal: AbortSignal, clientId?: s
       }))
       const base = {
         operation_id: operationId, rpc: call.getPath(), client_reported_context: context,
-        claimed_client_id: claimed?.clientId ?? null, identity_assurance: 'client_declared_pairing',
+        claimed_client_id: claimed?.clientId ?? null, identity_assurance: directoryPolicy ? 'service_credential_required' : 'client_declared_pairing',
         // Do not persist commands, arguments, search patterns, file bodies, environment or error messages.
         requested_path: typeof call.request.path === 'string' ? call.request.path.slice(0, 4096) : null,
         full_access_requested: call.request.full_access === true
@@ -496,8 +509,11 @@ function unary(handler: (request: ObjectValue, signal: AbortSignal, clientId?: s
       call.once('cancelled', () => controller.abort(new Error('RPC cancelled.')))
       try {
         if (audited && !await record({ event_type: 'rpc_admitted', access_check_passed: true, client_verification_bypassed: access.autoVerify })) return
-        if (businessMode) enforceBusinessPolicy(call.getPath().split('/').at(-1) ?? '', call.request)
-        let response = await handler(call.request, controller.signal, claimed?.clientId)
+        const directories = await directoryPolicy?.authorize(claimed?.clientId, call.metadata.get('x-lens-core-credential')[0])
+        if (directoryPolicy && audited && !await record({ event_type: 'directory_policy_authenticated', authenticated_client_id: claimed?.clientId })) return
+        if (businessMode || directoryPolicy) enforceBusinessPolicy(call.getPath().split('/').at(-1) ?? '', call.request)
+        let response = await fileContext.run(directories === undefined ? defaultFiles : new WorkspaceFiles(allowedParent, directories),
+          () => handler(call.request, controller.signal, claimed?.clientId))
         let receipt
         if (call.getPath().endsWith('/ReadFile')) {
           const bytes = Buffer.from(text(response.content), 'utf8')
@@ -517,7 +533,7 @@ function unary(handler: (request: ObjectValue, signal: AbortSignal, clientId?: s
         if (audited && !await record({ event_type: 'rpc_completed', access_check_passed: true, ...(receipt === undefined ? {} : { evidence: receipt }) })) return
         callback(null, response)
       } catch (error) {
-        const denied = error instanceof ResourceBoundaryError || error instanceof BusinessPolicyError
+        const denied = error instanceof ResourceBoundaryError || error instanceof BusinessPolicyError || error instanceof DirectoryPolicyError
         const failure = asServiceError(error, denied ? grpc.status.PERMISSION_DENIED : grpc.status.INVALID_ARGUMENT)
         if (audited && !await record({ event_type: denied ? 'resource_denied' : 'rpc_failed', ...(denied ? { reason_code: error.reasonCode } : {}), grpc_code: failure.code, access_check_passed: true, cancelled: controller.signal.aborted })) return
         callback(failure, null)

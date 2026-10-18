@@ -1,0 +1,9 @@
+{
+  "clients": [
+    {
+      "client_id": "sha256:REPLACE_WITH_APPROVED_CORE_CLIENT_ID",
+      "credential_sha256": "REPLACE_WITH_SHA256_OF_CORE_SERVICE_CREDENTIAL",
+      "directories": ["D:/Shared/Procurement"]
+    }
+  ]
+}
