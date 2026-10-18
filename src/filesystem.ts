@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { chmod, link, lstat, mkdir, open, readdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
-import { containsDirectory, DirectoryPolicyError } from './directory-policy.js'
+import { containsDirectory, DirectoryPolicyError, requireDirectoryPermissions, type DirectoryGrant, type DirectoryPermission } from './directory-policy.js'
 import { checkTextSize, contextualPatch, fileError, fileTextLimit, literalEdits, type FileEdit } from './file-edits.js'
 
 export interface FileEntry {
@@ -30,7 +30,7 @@ export interface PlannedChange {
 export class WorkspaceFiles {
   readonly #parent: Promise<string>
 
-  constructor(readonly allowedParent: string, readonly allowedDirectories?: readonly string[]) {
+  constructor(readonly allowedParent: string, readonly allowedDirectories?: readonly DirectoryGrant[], readonly requiredPermissions: readonly DirectoryPermission[] = []) {
     this.#parent = realpath(allowedParent)
   }
 
@@ -52,7 +52,7 @@ export class WorkspaceFiles {
       }
       const root = await realpath(candidate)
       if (!inside(parent, root)) throw new ResourceBoundaryError('Workspace path is outside the allowed parent.')
-      if (this.allowedDirectories && !this.allowedDirectories.some(directory => containsDirectory(directory, root))) throw new DirectoryPolicyError('Workspace is outside this Core client’s authorized directories.')
+      if (this.allowedDirectories && !this.allowedDirectories.some(directory => directory.permissions.length > 0 && containsDirectory(directory.path, root))) throw new DirectoryPolicyError('Workspace is outside this Core client’s authorized directories.')
       if (!(await stat(root)).isDirectory()) throw new Error('Workspace path is invalid.')
       roots.push(root)
     }
@@ -71,8 +71,10 @@ export class WorkspaceFiles {
     if (!Number.isSafeInteger(position) || position < 0) throw new Error('offset must be a non-negative safe integer.')
     if (position !== 0 && startLine !== 1) throw new Error('Use start_line or offset, not both.')
     options.signal?.throwIfAborted()
-    const target = await this.existing(paths, path, fullAccess)
-    if ((await stat(target)).isDirectory()) return readDirectory(target, position, startLine, maxLines, maxBytes, options.signal)
+    const target = await this.existing(paths, path, fullAccess, false)
+    const directory = (await stat(target)).isDirectory()
+    this.checkPermissions(target, directory ? ['list'] : this.requiredPermissions)
+    if (directory) return readDirectory(target, position, startLine, maxLines, maxBytes, options.signal)
     const handle = await open(target, 'r')
     try {
       const info = await handle.stat()
@@ -183,7 +185,8 @@ export class WorkspaceFiles {
   async canonical(paths: readonly string[], path: string, fullAccess: boolean): Promise<string> {
     try {
       return await this.existing(paths, path, fullAccess)
-    } catch {
+    } catch (error) {
+      if (!missing(error)) throw error
       // Missing, or a broken link: fall back to the unresolved target, which re-checks containment.
       return await this.target(paths, path, fullAccess)
     }
@@ -206,10 +209,10 @@ export class WorkspaceFiles {
   async browseParent(path: string): Promise<{ readonly parent: string; readonly path: string; readonly entries: readonly FileEntry[] }> {
     const parent = await this.#parent
     if (this.allowedDirectories && resolve(parent, path || '.') === parent) {
-      return { parent, path: '', entries: this.allowedDirectories.map(directory => ({ name: relative(parent, directory).replaceAll(sep, '/') || '.', isDirectory: true })) }
+      return { parent, path: '', entries: this.allowedDirectories.filter(directory => directory.permissions.includes('list')).map(directory => ({ name: relative(parent, directory.path).replaceAll(sep, '/') || '.', isDirectory: true })) }
     }
     const target = await realpath(resolve(parent, path || '.'))
-    if (this.allowedDirectories && !this.allowedDirectories.some(directory => containsDirectory(directory, target))) throw new DirectoryPolicyError('Directory is not authorized for this Core client.')
+    this.checkPermissions(target)
     if (!inside(parent, target)) throw new ResourceBoundaryError('Browse path is outside the allowed parent.')
     if (!(await stat(target)).isDirectory()) throw new Error('Browse path is not a directory.')
     return { parent, path: relative(parent, target).replaceAll(sep, '/'), entries: await entries(target) }
@@ -222,23 +225,34 @@ export class WorkspaceFiles {
     for (const root of selected) {
       const start = await this.existing([root], path || '.', fullAccess)
       if (!fullAccess && !inside(root, start)) continue
-      yield* walk(root, start, includeHidden)
+      for await (const file of walk(root, start, includeHidden)) {
+        this.checkPermissions(await realpath(file.absolutePath))
+        yield file
+      }
     }
   }
 
-  async existing(paths: readonly string[], path: string, fullAccess = false): Promise<string> {
+  checkPermissions(path: string, permissions = this.requiredPermissions): void {
+    if (this.allowedDirectories) requireDirectoryPermissions(this.allowedDirectories, path, permissions)
+  }
+
+  async existing(paths: readonly string[], path: string, fullAccess = false, checkPermissions = true): Promise<string> {
     const roots = fullAccess ? await rootsForFullAccess(paths) : (await this.validateRoots(paths)).paths
     const candidate = await realpath(resolvePath(roots, path))
     if (!fullAccess && !roots.some((root) => inside(root, candidate))) throw new ResourceBoundaryError('Path escapes the Workspace.')
+    if (checkPermissions) this.checkPermissions(candidate)
     return candidate
   }
 
   async target(paths: readonly string[], path: string, fullAccess = false): Promise<string> {
     const roots = fullAccess ? await rootsForFullAccess(paths) : (await this.validateRoots(paths)).paths
     const candidate = resolvePath(roots, path)
-    const resolvedParent = await realpath(await nearestExisting(dirname(candidate)))
+    const existingParent = await nearestExisting(dirname(candidate))
+    const resolvedParent = await realpath(existingParent)
     if (!fullAccess && !roots.some((root) => inside(root, resolvedParent))) throw new ResourceBoundaryError('Path escapes the Workspace.')
-    return candidate
+    const canonicalTarget = resolve(resolvedParent, relative(existingParent, candidate))
+    this.checkPermissions(canonicalTarget)
+    return canonicalTarget
   }
 }
 

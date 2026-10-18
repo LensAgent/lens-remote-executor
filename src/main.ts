@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { createHash, randomUUID } from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { DirectoryPolicy, DirectoryPolicyError } from './directory-policy.js'
+import { DirectoryPolicy, DirectoryPolicyError, directoryOperationPermissions } from './directory-policy.js'
 import { spawn } from 'node:child_process'
 import { readFile, rename, writeFile, mkdir, realpath } from 'node:fs/promises'
 import { basename, dirname, resolve } from 'node:path'
@@ -511,9 +511,14 @@ function unary(handler: (request: ObjectValue, signal: AbortSignal, clientId?: s
         if (audited && !await record({ event_type: 'rpc_admitted', access_check_passed: true, client_verification_bypassed: access.autoVerify })) return
         const directories = await directoryPolicy?.authorize(claimed?.clientId, call.metadata.get('x-lens-core-credential')[0])
         if (directoryPolicy && audited && !await record({ event_type: 'directory_policy_authenticated', authenticated_client_id: claimed?.clientId })) return
-        if (businessMode || directoryPolicy) enforceBusinessPolicy(call.getPath().split('/').at(-1) ?? '', call.request)
-        let response = await fileContext.run(directories === undefined ? defaultFiles : new WorkspaceFiles(allowedParent, directories),
-          () => handler(call.request, controller.signal, claimed?.clientId))
+        const method = call.getPath().split('/').at(-1) ?? ''
+        if (businessMode) enforceBusinessPolicy(method, call.request)
+        const permissions = directories === undefined ? [] : directoryOperationPermissions(method, call.request)
+        let response = await fileContext.run(directories === undefined ? defaultFiles : new WorkspaceFiles(allowedParent, directories, permissions), async () => {
+          // Check before history idempotency replay too: revocation must not expose old write receipts.
+          if (directories !== undefined && permissions.includes('write')) await files.canonical(strings(call.request.workspace_paths), string(call.request.path), false)
+          return handler(call.request, controller.signal, claimed?.clientId)
+        })
         let receipt
         if (call.getPath().endsWith('/ReadFile')) {
           const bytes = Buffer.from(text(response.content), 'utf8')
