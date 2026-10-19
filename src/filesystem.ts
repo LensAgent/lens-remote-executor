@@ -30,7 +30,7 @@ export interface PlannedChange {
 export class WorkspaceFiles {
   readonly #parent: Promise<string>
 
-  constructor(readonly allowedParent: string, readonly allowedDirectories?: readonly DirectoryGrant[], readonly requiredPermissions: readonly DirectoryPermission[] = []) {
+  constructor(readonly allowedParent: string, readonly allowedDirectories?: readonly DirectoryGrant[], readonly requiredPermissions: readonly DirectoryPermission[] = [], readonly consentedRoots: readonly string[] = []) {
     this.#parent = realpath(allowedParent)
   }
 
@@ -40,7 +40,7 @@ export class WorkspaceFiles {
     let created = false
     for (const value of paths) {
       const candidate = resolve(isAbsolute(value) ? value : resolve(parent, value))
-      if (!inside(parent, candidate)) throw new ResourceBoundaryError('Workspace path is outside the allowed parent.')
+      if (!inside(parent, candidate) && !this.consentedRoots.some(root => inside(root, candidate))) throw new ResourceBoundaryError('Workspace path is outside the allowed parent.')
       if (createIfMissing) {
         try {
           await stat(candidate)
@@ -51,7 +51,7 @@ export class WorkspaceFiles {
         }
       }
       const root = await realpath(candidate)
-      if (!inside(parent, root)) throw new ResourceBoundaryError('Workspace path is outside the allowed parent.')
+      if (!inside(parent, root) && !this.consentedRoots.some(allowed => inside(allowed, root))) throw new ResourceBoundaryError('Workspace path is outside the allowed parent.')
       if (this.allowedDirectories && !this.allowedDirectories.some(directory => directory.permissions.length > 0 && containsDirectory(directory.path, root))) throw new DirectoryPolicyError('Workspace is outside this Core client’s authorized directories.')
       if (!(await stat(root)).isDirectory()) throw new Error('Workspace path is invalid.')
       roots.push(root)
