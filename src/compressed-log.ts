@@ -80,7 +80,8 @@ export async function sealCompressedLog(path: string): Promise<void> {
     const output = await open(temporary, 'wx', 0o600)
     try {
       await output.writeFile(LOG_MAGIC)
-      let pending = Buffer.alloc(0)
+      const pending = Buffer.allocUnsafe(MAX_BLOCK_BYTES)
+      let used = 0
       const stream = blocks(input)
       for (;;) {
         const next = await stream.next()
@@ -88,13 +89,18 @@ export async function sealCompressedLog(path: string): Promise<void> {
           if (next.value) throw new CompressedLogError('integrity')
           break
         }
-        pending = Buffer.concat([pending, next.value])
-        while (pending.length >= MAX_BLOCK_BYTES) {
-          await writeBlocks(output, pending.subarray(0, MAX_BLOCK_BYTES))
-          pending = pending.subarray(MAX_BLOCK_BYTES)
+        for (let offset = 0; offset < next.value.length;) {
+          const length = Math.min(MAX_BLOCK_BYTES - used, next.value.length - offset)
+          next.value.copy(pending, used, offset, offset + length)
+          used += length
+          offset += length
+          if (used === MAX_BLOCK_BYTES) {
+            await writeBlocks(output, pending)
+            used = 0
+          }
         }
       }
-      await writeBlocks(output, pending)
+      await writeBlocks(output, pending.subarray(0, used))
       await output.sync()
     } finally { await output.close() }
   } catch (error) {

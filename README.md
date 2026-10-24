@@ -126,10 +126,10 @@ Shutdown  -> { status: "stopping", ... }，随后进程退出
 | 存储 | 物理格式与读取合同 |
 |---|---|
 | Evidence | `<id>.zst` 保存返回的原始字节，`<id>.receipt.json.zst` 保存 receipt JSON；先确认 payload fsync，再写入并确认 receipt fsync。SHA-256 和大小仍描述原文。 |
-| 审计 | `<segment-id>.zlog`：8 字节 ASCII `LENSZLG1`，随后重复 8 字节块头（压缩长度、原文长度，均为 uint32LE）和完整 zstd frame。每块原文最多 4 MiB，JSONL 记录可以跨块。 |
+| 审计 | `<segment-id>.active.zlog`（活动段）或 `<segment-id>.zlog`（封存段）：8 字节 ASCII `LENSZLG1`，随后重复 8 字节块头（压缩长度、原文长度，均为 uint32LE）和完整 zstd frame。每块原文最多 4 MiB，JSONL 记录可以跨块。 |
 | 文件历史 | Git tree 中的 `meta.json.zst`、`<ordinal>.before.zst`、`<ordinal>.after.zst` 都是原生 zstd blob。Git 仍负责 refs、CAS、可达性与 GC，Git 自身的对象容器/pack 格式不变。 |
 
-审计 append 串行执行，整条记录所有块写完并 fsync 后才确认成功。正常关闭时会把段重新压为较大块，通过临时文件、fsync 和 rename 替换；逻辑 JSONL 字节、segment、sequence、hash chain 和游标身份保持不变，不添加自动删除策略。崩溃留下的不完整末尾块或末尾 JSONL 记录会报告 `incomplete_tail`；完整块校验或原文长度错误会报告 integrity 错误。查询仍按原文字节限制 32 MiB 扫描、1 MiB 返回。
+审计 append 串行执行，整条记录所有块写完并 fsync 后才确认成功。正常关闭时会把段重新压为较大块，通过临时文件、fsync 和 rename 替换，再原子重命名为封存段；逻辑 JSONL 字节、segment、sequence、hash chain 和规范化游标身份保持不变，不添加自动删除策略。活动段因崩溃留下的不完整末尾块或末尾 JSONL 记录会报告 `incomplete_tail`；封存段中的残缺尾部，以及所有完整块的校验或原文长度错误，都会报告 integrity 错误。查询仍按原文字节限制 32 MiB 扫描、1 MiB 返回。
 
 格式切换不执行自动迁移或删除。请为新版本使用新的历史、Evidence 和审计目录，保留旧目录备份。旧 Git history、Evidence `.bin`/`.json` 和审计 `.jsonl` 会被拒绝；旧格式读出需要使用对应旧版本。配置、配对信息、状态身份、索引、序号和工作区原文件保持各自的原有格式。
 

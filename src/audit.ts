@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, open, readdir, type FileHandle } from 'node:fs/promises'
+import { mkdir, open, readdir, rename, type FileHandle } from 'node:fs/promises'
 import { join } from 'node:path'
 import { LOG_MAGIC, sealCompressedLog, writeBlocks } from './compressed-log.js'
 
@@ -10,8 +10,11 @@ export class AuditLog {
   #sequence = 0
   #previousHash: string | null = null
   #closed = false
+  #path: string
 
-  private constructor(readonly handle: FileHandle, readonly segmentId: string, readonly path: string) {}
+  private constructor(readonly handle: FileHandle, readonly segmentId: string, path: string) { this.#path = path }
+
+  get path(): string { return this.#path }
 
   static async create(directory: string): Promise<AuditLog> {
     await mkdir(directory, { recursive: true })
@@ -19,7 +22,7 @@ export class AuditLog {
       throw new Error('Unsupported audit storage format; use a new audit directory.')
     }
     const id = randomUUID()
-    const path = join(directory, `${id}.zlog`)
+    const path = join(directory, `${id}.active.zlog`)
     const handle = await open(path, 'ax', 0o600)
     try { await handle.writeFile(LOG_MAGIC); await handle.sync() }
     catch (error) { await handle.close(); throw error }
@@ -51,5 +54,8 @@ export class AuditLog {
     await this.handle.close()
     if (this.#failure !== undefined) throw new Error('Audit storage is unavailable.', { cause: this.#failure })
     await sealCompressedLog(this.path)
+    const sealed = this.path.replace(/\.active\.zlog$/u, '.zlog')
+    await rename(this.path, sealed)
+    this.#path = sealed
   }
 }

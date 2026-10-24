@@ -22,7 +22,9 @@ export async function queryAudit(directory: string, clientId: string, projectId:
   try {
     const entries = await readdir(directory)
     if (entries.some(name => name.endsWith('.jsonl'))) throw new AuditQueryError('integrity')
-    const names = entries.filter(name => name.endsWith('.zlog')).sort()
+    const names = entries.filter(name => name.endsWith('.zlog'))
+      .map(name => ({ name, segmentName: name.replace(/\.active\.zlog$/u, '.zlog') }))
+      .sort((left, right) => left.segmentName < right.segmentName ? -1 : left.segmentName > right.segmentName ? 1 : 0)
     if (names.length > 1000) throw new AuditQueryError('limit')
     const items: string[] = []
     let scannedBytes = 0
@@ -31,20 +33,27 @@ export async function queryAudit(directory: string, clientId: string, projectId:
     let hasMore = false
     let cursorFound = after === ''
     let incompleteTail = false
-    for (const name of names) {
-      const path = join(directory, name)
-      const entry = await lstat(path)
-      if (!entry.isFile() || entry.isSymbolicLink()) throw new AuditQueryError('integrity')
-      const file = await open(path, 'r')
+    for (const { name, segmentName } of names) {
+      let active = name.endsWith('.active.zlog')
+      const file = await openAuditFile(join(directory, name)).catch((error: unknown) => {
+        if (!active || typeof error !== 'object' || error === null || !('code' in error) || error.code !== 'ENOENT') throw error
+        // Closing a segment can rename it after readdir/lstat. Retry only that exact sealed identity.
+        active = false
+        return openAuditFile(join(directory, segmentName))
+      })
       let bytes: Buffer
       try {
         const decoded = await readCompressedLog(file, 32 * 1024 * 1024 - scannedBytes)
         bytes = decoded.bytes
         scannedBytes += bytes.length
+        if (decoded.incompleteTail && !active) throw new AuditQueryError('integrity')
         incompleteTail ||= decoded.incompleteTail
       } finally { await file.close() }
       const lastNewline = bytes.lastIndexOf(10)
-      if (lastNewline !== bytes.length - 1) incompleteTail = true
+      if (lastNewline !== bytes.length - 1) {
+        if (!active) throw new AuditQueryError('integrity')
+        incompleteTail = true
+      }
       const lines = lastNewline < 0 ? [] : bytes.subarray(0, lastNewline).toString('utf8').split('\n')
       let previous: string | null = null
       let sequence = 0
@@ -63,7 +72,7 @@ export async function queryAudit(directory: string, clientId: string, projectId:
         }
         previous = hash
         sequence += 1
-        const key = `${name}:${String(sequence).padStart(16, '0')}`
+        const key = `${segmentName}:${String(sequence).padStart(16, '0')}`
         const context = record.client_reported_context as Record<string, unknown> | null
         if (record.claimed_client_id !== clientId || context?.project_id !== projectId || context.task_id !== taskId) continue
         if (key === after) cursorFound = true
@@ -86,4 +95,10 @@ export async function queryAudit(directory: string, clientId: string, projectId:
     if (error instanceof CompressedLogError) throw new AuditQueryError(error.reason)
     throw new AuditQueryError('unavailable')
   }
+}
+
+async function openAuditFile(path: string) {
+  const entry = await lstat(path)
+  if (!entry.isFile() || entry.isSymbolicLink()) throw new AuditQueryError('integrity')
+  return open(path, 'r')
 }

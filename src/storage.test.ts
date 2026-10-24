@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { mkdtemp, mkdir, open, readFile, readdir, rm, unlink, writeFile } from 'node:fs/promises'
+import fs from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -92,19 +94,30 @@ test('audit preserves sequence, hash chain and cursor across sealing and reports
   const first = await query(directory, 3)
   assert.equal(first.events_json.length, 3)
   assert.ok(first.next_cursor)
+  assert.ok(audit.path.endsWith('.active.zlog'))
   const before = await readFile(audit.path)
   await audit.close()
+  assert.ok(!audit.path.endsWith('.active.zlog'))
   const after = await readFile(audit.path)
   assert.ok(after.length < before.length)
   const second = await query(directory, 100, first.next_cursor)
   assert.deepEqual(second.events_json.map(line => (JSON.parse(line) as { index: number }).index), [3, 4, 5, 6, 7])
   assert.equal(second.incomplete_tail, false)
-  const output = await open(audit.path, 'a')
+  await writeFile(audit.path, after.subarray(0, after.length - 1))
+  await assert.rejects(query(directory), (error: unknown) => error instanceof AuditQueryError && error.reason === 'integrity')
+  await writeFile(audit.path, after)
+  const active = await AuditLog.create(directory)
+  const activePath = active.path
+  await active.close()
+  await unlink(active.path)
+  const output = await open(activePath, 'wx')
+  await output.writeFile(LOG_MAGIC)
   try { await writeBlocks(output, Buffer.from('{"unfinished":')); await output.writeFile(Buffer.from([1, 2])) }
   finally { await output.close() }
   const tail = await query(directory)
   assert.equal(tail.events_json.length, 8)
   assert.equal(tail.incomplete_tail, true)
+  await unlink(activePath)
   const damaged = Buffer.from(after)
   damaged[damaged.length - 1] = (damaged[damaged.length - 1] ?? 0) ^ 1
   await writeFile(audit.path, damaged)
@@ -119,6 +132,27 @@ test('audit fails closed on fsync failure and never releases subsequent appends'
   await assert.rejects(audit.append(scopedEvent(1)), /sync failed/u)
   await assert.rejects(audit.append(scopedEvent(2)), /unavailable/u)
   await assert.rejects(audit.close(), /unavailable/u)
+})
+
+test('audit follows the same sealed identity when close races with lstat or open', async t => {
+  for (const phase of ['before-lstat', 'before-open']) {
+    const directory = await mkdtemp(join(tmpdir(), 'lens-audit-race-'))
+    t.after(() => rm(directory, { recursive: true, force: true }))
+    const audit = await AuditLog.create(directory)
+    await audit.append(scopedEvent(1))
+    const activePath = audit.path
+    const original = fs.lstat
+    const mock = t.mock.method(fs, 'lstat', async (...args: Parameters<typeof fs.lstat>) => {
+      if (args[0] === activePath && phase === 'before-lstat') await audit.close()
+      const result = await original(...args)
+      if (args[0] === activePath && phase === 'before-open') await audit.close()
+      return result
+    })
+    syncBuiltinESMExports()
+    try {
+      assert.equal((await query(directory)).events_json.length, 1)
+    } finally { mock.mock.restore(); syncBuiltinESMExports() }
+  }
 })
 
 test('audit scan and return limits count decoded bytes', async t => {
