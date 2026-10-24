@@ -121,23 +121,25 @@ Shutdown  -> { status: "stopping", ... }，随后进程退出
 
 ## 持久化载荷格式
 
-Evidence 和审计载荷使用 Node 原生 zstd，固定压缩等级 19，并开启 frame checksum，不把压缩结果转换成 Base64。文件历史保存为原生 Git blob，由 Git 自身负责对象压缩、pack 和 delta，不额外包裹 zstd。协议图片与分页游标中的 Base64 编码不受此存储格式影响。
+Evidence 和审计先保存原始字节。Executor 进程拥有一个后台维护队列，每分钟检查一次；某个文件连续 30 分钟没有写入或业务读取后，才使用 Node 原生异步 zstd（level 19、frame checksum）冷却。全进程最多运行一个维护任务，压缩在线程池执行。重启会为现有可维护文件重新给予 30 分钟宽限期。共享审计目录中仅冷却自己的活动段、封存段，或能以 ESRCH 确认原 PID 已退出的遗留活动段；没有 owner 的旧活动段、EPERM 和 PID 复用均保守跳过。压缩数据直接保存为二进制，协议图片和分页游标的 Base64 编码不受影响。
 
 | 存储 | 物理格式与读取合同 |
 |---|---|
-| Evidence | `<id>.zst` 保存返回的原始字节，`<id>.receipt.json.zst` 保存 receipt JSON；先确认 payload fsync，再写入并确认 receipt fsync。SHA-256 和大小仍描述原文。 |
-| 审计 | `<segment-id>.active.zlog`（活动段）或 `<segment-id>.zlog`（封存段）：8 字节 ASCII `LENSZLG1`，随后重复 8 字节块头（压缩长度、原文长度，均为 uint32LE）和完整 zstd frame。每块原文最多 4 MiB，JSONL 记录可以跨块。 |
-| 文件历史 | Git tree 中的 `meta.json` 保存原始 JSON，`<ordinal>.before`、`<ordinal>.after` 保存修改前后的原始字节。Git 负责原生 blob、pack/delta、refs、CAS、可达性与 GC。 |
+| Evidence | `<id>.blob` 保存返回字节，`<id>.receipt.blob` 保存 receipt JSON。16 字节头为 ASCII `LENSOBJ2`、uint32LE encoding（0=raw、1=zstd）、uint32LE 原文长度。冷热替换保持路径稳定。先 payload fsync，再 receipt fsync，SHA-256 和大小始终描述原文。单个对象最多 64 MiB 原文。 |
+| 审计 | `<segment-id>.p<PID>.active.zlog`（活动段）或 `<segment-id>.p<PID>.zlog`（封存段）。8 字节 ASCII `LENSZLG2` 后重复 12 字节块头（stored length、original length、encoding，均为 uint32LE）和相应正文。每块原文最多 4 MiB，JSONL 记录可以跨块；前台追加使用 raw，冷却后可混合 raw 与 zstd 块。 |
+| 文件历史 | Git tree 中的 `meta.json` 保存原始 JSON，`<ordinal>.before`、`<ordinal>.after` 保存修改前后的原始字节。Git 负责原生 blob、pack/delta、refs、CAS、可达性与 GC，不添加额外 zstd。 |
 
-审计 append 串行执行，整条记录所有块写完并 fsync 后才确认成功。正常关闭时会把段重新压为较大块，通过临时文件、fsync 和 rename 替换，再原子重命名为封存段；逻辑 JSONL 字节、segment、sequence、hash chain 和规范化游标身份保持不变，不添加自动删除策略。活动段因崩溃留下的不完整末尾块或末尾 JSONL 记录会报告 `incomplete_tail`；封存段中的残缺尾部，以及所有完整块的校验或原文长度错误，都会报告 integrity 错误。查询仍按原文字节限制 32 MiB 扫描、1 MiB 返回。
+审计 append 串行执行，整条记录所有块写完并 fsync 后才确认成功。关闭仅将活动段重命名为封存段，不立即压缩。后台冷却在写入队列之外生成临时文件，发布时重新核对活动 generation 和源文件身份，并进入同一写入队列，避免覆盖新追加记录。Evidence 也在发布前核对源文件；文件被删除或替换时放弃旧压缩结果。后台维护不新增删除或保留策略，进程关闭时停止调度并等待正在运行的工作退出。
 
-格式切换不执行自动迁移或删除。请为新版本使用新的历史、Evidence 和审计目录，保留旧目录备份。zstd Git history version 2、无标记的旧 Git history、Evidence `.bin`/`.json` 和审计 `.jsonl` 会被拒绝；旧格式读出需要使用对应旧版本。配置、配对信息、状态身份、索引、序号和工作区原文件保持各自的原有格式。
+冷热转换保持逻辑字节、segment、sequence、hash chain 和规范化游标身份。活动段因崩溃留下的不完整末尾块或末尾 JSONL 记录报告 `incomplete_tail`；封存段残缺尾部、无效编码、原文长度错误及冷块 checksum 错误报告 integrity 错误。查询仍按原文字节限制 32 MiB 扫描、1 MiB 返回；审计查询会更新所读取段的活动时间。Evidence 和审计的冷数据可直接读取，读取不要求等待预热。对象头和正文使用同一个文件句柄，避免路径替换导致混读。
 
-构建后可只读解码 Evidence 或审计文件，输出原始二进制字节或审计 JSONL：
+格式切换不执行自动迁移或删除。请为新版本使用新的 Evidence 和审计目录并保留旧目录备份；原生 Git version 3 历史可继续使用。zstd Git history version 2、无标记旧 Git history、Evidence `.bin`/`.json`/`.zst` 以及旧审计 `.jsonl`/`LENSZLG1` 会被拒绝。配置、配对信息、状态身份、索引、序号和工作区原文件保持原有格式。
+
+构建后可只读解码冷热对象或日志，输出原始二进制字节或审计 JSONL：
 
 ```sh
-node dist/decode-storage.js snapshot.zst > snapshot.bin
+node dist/decode-storage.js snapshot.blob > snapshot.bin
 node dist/decode-storage.js segment.zlog > segment.jsonl
 ```
 
-Git 历史的原文可直接使用 Git 原生 `cat-file blob <oid>` 或 `show <ref>:meta.json` 读取。zstd 解码入口拒绝没有 checksum 的 zstd frame，单次解码最多 256 MiB 原文。日志入口会拒绝不完整的物理块；审计查询额外检查逻辑记录和哈希链。解码文件可能包含敏感原文，按原数据的访问规则保存。验证命令为 `pnpm test`、`pnpm run typecheck`、`pnpm run lint`、`pnpm run build`；每次构建成功后运行 `pnpm run betterleaks`，扫描当前可提交文件（含新增未跟踪文件），输出使用 `--redact`。
+Git 历史使用原生 `cat-file blob <oid>` 或 `show <ref>:meta.json` 读取。对象解码最多 64 MiB，日志 CLI 单次解码最多 256 MiB；日志 CLI 拒绝不完整的物理块，审计查询额外检查逻辑记录和哈希链。解码文件可能包含敏感原文，按原数据的访问规则保存。验证命令为 `pnpm test`、`pnpm run typecheck`、`pnpm run lint`、`pnpm run build`；每次构建成功后运行 `pnpm run betterleaks`，扫描当前可提交文件（含新增未跟踪文件），输出使用 `--redact`。

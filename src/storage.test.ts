@@ -11,7 +11,8 @@ import { AuditLog } from './audit.ts'
 import { AuditQueryError, queryAudit } from './audit-query.ts'
 import { LOG_MAGIC, MAX_BLOCK_BYTES, readCompressedLog, writeBlocks } from './compressed-log.ts'
 import { EvidenceStore } from './evidence.ts'
-import { decodeBytes, decodeJson, encodeBytes } from './storage-codec.ts'
+import { decodeBytes, encodeBytes } from './storage-codec.ts'
+import { readStoredObject } from './stored-object.ts'
 
 test('zstd payloads preserve binary bytes and reject legacy, unchecked, corrupt and oversized frames', () => {
   const raw = Buffer.from([0, 255, 254, 128, 10, 0, 99])
@@ -29,7 +30,7 @@ test('zstd payloads preserve binary bytes and reject legacy, unchecked, corrupt 
   assert.throws(() => decodeBytes(compressed))
 })
 
-test('evidence stores compressed payload and receipt with original identity, and rejects old stores untouched', async t => {
+test('evidence stores hot payload and receipt with original identity, and rejects old stores untouched', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'lens-evidence-'))
   t.after(() => rm(directory, { recursive: true, force: true }))
   const raw = Buffer.from('Returned content\0'.repeat(1000))
@@ -38,8 +39,13 @@ test('evidence stores compressed payload and receipt with original identity, and
   })
   assert.equal(receipt.content_sha256, createHash('sha256').update(raw).digest('hex'))
   assert.equal(receipt.returned_bytes, raw.length)
-  assert.deepEqual(decodeBytes(await readFile(join(directory, `${receipt.evidence_id}.zst`))), raw)
-  assert.deepEqual(decodeJson(await readFile(join(directory, `${receipt.evidence_id}.receipt.json.zst`))), receipt)
+  const payloadPath = join(directory, `${receipt.evidence_id}.blob`)
+  const payload = await readFile(payloadPath)
+  assert.equal(payload.readUInt32LE(8), 0)
+  assert.deepEqual(payload.subarray(16), raw)
+  assert.deepEqual(await readStoredObject(payloadPath), raw)
+  const storedReceipt: unknown = JSON.parse((await readStoredObject(join(directory, `${receipt.evidence_id}.receipt.blob`))).toString('utf8'))
+  assert.deepEqual(storedReceipt, receipt)
   assert.equal((await readdir(directory)).length, 2)
   const legacy = join(directory, 'legacy')
   await mkdir(legacy)
@@ -56,7 +62,7 @@ test('block framing round trips a record spanning blocks and distinguishes trunc
   const file = await open(path, 'wx+')
   try {
     await file.writeFile(LOG_MAGIC)
-    await writeBlocks(file, raw)
+    await writeBlocks(file, raw, 1)
     const decoded = await readCompressedLog(file, raw.length)
     assert.deepEqual(decoded, { bytes: raw, incompleteTail: false })
     await assert.rejects(readCompressedLog(file, raw.length - 1), /limit/u)
@@ -77,7 +83,7 @@ test('block framing round trips a record spanning blocks and distinguishes trunc
   await assert.rejects(check(wrongLength), /integrity/u)
   // A short frame whose outer length was also adjusted is corruption, not an interrupted append.
   const firstLength = complete.readUInt32LE(8)
-  const truncatedFrame = Buffer.from(complete.subarray(0, 16 + firstLength - 1))
+  const truncatedFrame = Buffer.from(complete.subarray(0, 20 + firstLength - 1))
   truncatedFrame.writeUInt32LE(firstLength - 1, 8)
   await assert.rejects(check(truncatedFrame), /integrity/u)
   await assert.rejects(check(Buffer.from('old jsonl\n')), /integrity/u)
@@ -99,7 +105,7 @@ test('audit preserves sequence, hash chain and cursor across sealing and reports
   await audit.close()
   assert.ok(!audit.path.endsWith('.active.zlog'))
   const after = await readFile(audit.path)
-  assert.ok(after.length < before.length)
+  assert.deepEqual(after, before)
   const second = await query(directory, 100, first.next_cursor)
   assert.deepEqual(second.events_json.map(line => (JSON.parse(line) as { index: number }).index), [3, 4, 5, 6, 7])
   assert.equal(second.incomplete_tail, false)
@@ -167,7 +173,7 @@ test('audit scan and return limits count decoded bytes', async t => {
   const output = await open(path, 'wx')
   try {
     await output.writeFile(LOG_MAGIC)
-    for (let index = 0; index < 9; index += 1) await writeBlocks(output, Buffer.alloc(MAX_BLOCK_BYTES, 97))
+    for (let index = 0; index < 9; index += 1) await writeBlocks(output, Buffer.alloc(MAX_BLOCK_BYTES, 97), 1)
   } finally { await output.close() }
   await assert.rejects(query(directory), (error: unknown) => error instanceof AuditQueryError && error.reason === 'limit')
 })

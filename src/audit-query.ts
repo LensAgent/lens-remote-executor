@@ -10,7 +10,7 @@ export class AuditQueryError extends Error {
 }
 
 /** Metadata-only, caller-scoped query. Pairing remains a declared device identity, not an employee. */
-export async function queryAudit(directory: string, clientId: string, projectId: string, taskId: string, limit: number, cursor: string) {
+export async function queryAudit(directory: string, clientId: string, projectId: string, taskId: string, limit: number, cursor: string, touch?: (path: string) => void) {
   let after = ''
   if (cursor !== '') {
     try {
@@ -34,6 +34,7 @@ export async function queryAudit(directory: string, clientId: string, projectId:
     let cursorFound = after === ''
     let incompleteTail = false
     for (const { name, segmentName } of names) {
+      touch?.(join(directory, segmentName))
       let active = name.endsWith('.active.zlog')
       const file = await openAuditFile(join(directory, name)).catch((error: unknown) => {
         if (!active || typeof error !== 'object' || error === null || !('code' in error) || error.code !== 'ENOENT') throw error

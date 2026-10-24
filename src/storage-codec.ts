@@ -1,11 +1,29 @@
-import { constants, zstdCompressSync, zstdDecompressSync } from 'node:zlib'
+import { constants, zstdCompress, zstdCompressSync, zstdDecompress, zstdDecompressSync } from 'node:zlib'
+
+const params = { [constants.ZSTD_c_compressionLevel]: 19, [constants.ZSTD_c_checksumFlag]: 1 }
 
 /** Business payloads are native zstd frames, with an integrity checksum. */
 export function encodeBytes(bytes: Uint8Array): Buffer {
-  return zstdCompressSync(bytes, { params: {
-    [constants.ZSTD_c_compressionLevel]: 19,
-    [constants.ZSTD_c_checksumFlag]: 1
-  } })
+  return zstdCompressSync(bytes, { params })
+}
+
+/** Background work runs in the native thread pool, never synchronous compression in a timer. */
+export function encodeBytesAsync(bytes: Uint8Array): Promise<Buffer> {
+  return new Promise((accept, reject) => {
+    zstdCompress(bytes, { params }, (error, compressed) => error === null ? accept(compressed) : reject(error))
+  })
+}
+
+export function decodeBytesAsync(bytes: Uint8Array, maxBytes: number): Promise<Buffer> {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) return Promise.reject(new RangeError('Invalid storage decode limit.'))
+  assertCompleteFrame(bytes)
+  return new Promise((accept, reject) => {
+    zstdDecompress(bytes, { maxOutputLength: Math.max(1, maxBytes) }, (error, decoded) => {
+      if (error !== null) reject(error)
+      else if (decoded.length > maxBytes) reject(new RangeError('The storage payload exceeds the decode limit.'))
+      else accept(decoded)
+    })
+  })
 }
 
 export function decodeBytes(bytes: Uint8Array, maxBytes = 256 * 1024 * 1024): Buffer {
