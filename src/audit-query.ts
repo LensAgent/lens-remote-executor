@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { readdir, open, lstat } from 'node:fs/promises'
 import { join } from 'node:path'
+import { CompressedLogError, readCompressedLog } from './compressed-log.js'
 
 export class AuditQueryError extends Error {
   constructor(readonly reason: 'invalid_cursor' | 'stale_cursor' | 'integrity' | 'limit' | 'unavailable') {
@@ -19,7 +20,9 @@ export async function queryAudit(directory: string, clientId: string, projectId:
     } catch { throw new AuditQueryError('invalid_cursor') }
   }
   try {
-    const names = (await readdir(directory)).filter(name => name.endsWith('.jsonl')).sort()
+    const entries = await readdir(directory)
+    if (entries.some(name => name.endsWith('.jsonl'))) throw new AuditQueryError('integrity')
+    const names = entries.filter(name => name.endsWith('.zlog')).sort()
     if (names.length > 1000) throw new AuditQueryError('limit')
     const items: string[] = []
     let scannedBytes = 0
@@ -35,17 +38,10 @@ export async function queryAudit(directory: string, clientId: string, projectId:
       const file = await open(path, 'r')
       let bytes: Buffer
       try {
-        const info = await file.stat()
-        if (!info.isFile()) throw new AuditQueryError('integrity')
-        scannedBytes += info.size
-        if (scannedBytes > 32 * 1024 * 1024) throw new AuditQueryError('limit')
-        bytes = Buffer.alloc(info.size)
-        let offset = 0
-        while (offset < bytes.length) {
-          const result = await file.read(bytes, offset, bytes.length - offset, offset)
-          if (result.bytesRead === 0) throw new AuditQueryError('unavailable')
-          offset += result.bytesRead
-        }
+        const decoded = await readCompressedLog(file, 32 * 1024 * 1024 - scannedBytes)
+        bytes = decoded.bytes
+        scannedBytes += bytes.length
+        incompleteTail ||= decoded.incompleteTail
       } finally { await file.close() }
       const lastNewline = bytes.lastIndexOf(10)
       if (lastNewline !== bytes.length - 1) incompleteTail = true
@@ -87,6 +83,7 @@ export async function queryAudit(directory: string, clientId: string, projectId:
       ordering: 'segment_filename_then_sequence', scope: 'requesting_declared_client_project_task', completeness: 'partial' }
   } catch (error) {
     if (error instanceof AuditQueryError) throw error
+    if (error instanceof CompressedLogError) throw new AuditQueryError(error.reason)
     throw new AuditQueryError('unavailable')
   }
 }

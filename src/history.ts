@@ -4,6 +4,7 @@ import { unlinkSync } from 'node:fs'
 import { access, mkdir, open, readFile, unlink } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { writeAtomic } from './filesystem.js'
+import { decodeBytes, decodeJson, encodeBytes, encodeJson } from './storage-codec.js'
 
 // Executor-local Git-backed File History.
 //
@@ -15,7 +16,7 @@ import { writeAtomic } from './filesystem.js'
 // Storage is one bare Git repository per Workspace, outside the Workspace itself, so it never
 // interacts with the user's own .git, index, branches or .gitignore. Git is used as a content
 // addressed store, not as version control: each Call becomes one commit whose tree holds a
-// meta.json blob plus the before/after blobs, reachable from refs/lens/calls/<call-id>. A ref per
+// meta.json.zst blob plus the before/after zstd blobs, reachable from refs/lens/calls/<call-id>. A ref per
 // Call keeps every recorded object reachable (loose objects with no ref are pruned by git gc) and
 // makes retention a single ref delete.
 //
@@ -30,16 +31,19 @@ export interface FileChange {
   readonly absolutePath: string
   readonly rootPath: string
   readonly existedBefore: boolean
-  // Git blob id of the content before the Call; null when the file did not exist.
+  // Git object ids locate compressed blobs; they never identify working-file bytes.
   readonly beforeOid: string | null
-  // Git blob id of the content the Call wrote; null when the file does not exist after the Call.
   readonly afterOid: string | null
+  readonly beforeSha256: string | null
+  readonly beforeSize: number | null
+  readonly afterSha256: string | null
+  readonly afterSize: number | null
 }
 
 export type ReplyValue = Readonly<Record<string, string | number | boolean>>
 
 export interface ChangeRecord {
-  readonly version: 1
+  readonly version: 2
   readonly workspaceId: string
   readonly callId: string
   readonly sequence: number
@@ -48,8 +52,7 @@ export interface ChangeRecord {
   readonly files: readonly FileChange[]
   // Digest of the request that produced this record, and the response that was sent for it. Together
   // they make a retried EditFile/PatchFile idempotent: the same Call id with the same digest replays
-  // the recorded reply instead of touching the file again. Empty/null on records written before this
-  // was recorded, which simply disables the replay path for them.
+  // the recorded reply instead of touching the file again. Empty/null when no reply was recorded.
   readonly requestDigest: string
   readonly reply: ReplyValue | null
 }
@@ -100,7 +103,7 @@ export interface DescribeOutcome {
 interface Plan {
   readonly ordered: readonly ChangeRecord[]
   readonly missing: readonly string[]
-  readonly target: ReadonlyMap<string, { readonly rootPath: string; readonly oid: string | null }>
+  readonly target: ReadonlyMap<string, { readonly rootPath: string; readonly oid: string | null; readonly content: ContentIdentity | null }>
   readonly touched: ReadonlyMap<string, readonly string[]>
   readonly conflicts: readonly RevertConflict[]
 }
@@ -274,18 +277,35 @@ export class FileHistory {
   }
 
   async #prepare(workspaceId: string, callId: string, changes: readonly PendingChange[], request: { readonly digest: string; readonly reply: ReplyValue } | null): Promise<ChangeRecord> {
+    if (!valid(callId)) throw new Error('Call id is invalid.')
     const repository = await this.#repository(workspaceId)
     const sequence = await this.#nextSequence(workspaceId)
-    const files = changes.map((change, ordinal) => ({
-      ordinal,
-      absolutePath: change.absolutePath,
-      rootPath: change.rootPath,
-      existedBefore: change.before !== null,
-      beforeOid: change.before === null ? null : blobId(repository.hash, change.before),
-      afterOid: change.after === null ? null : blobId(repository.hash, change.after)
-    }))
+    const blobs = new Map<string, Buffer>()
+    const store = (raw: Buffer | null): string | null => {
+      if (raw === null) return null
+      const compressed = encodeBytes(raw)
+      const oid = blobId(repository.hash, compressed)
+      blobs.set(oid, compressed)
+      return oid
+    }
+    const files = changes.map((change, ordinal) => {
+      const before = identity(change.before)
+      const after = identity(change.after)
+      return {
+        ordinal,
+        absolutePath: change.absolutePath,
+        rootPath: change.rootPath,
+        existedBefore: change.before !== null,
+        beforeOid: store(change.before),
+        afterOid: store(change.after),
+        beforeSha256: before?.sha256 ?? null,
+        beforeSize: before?.size ?? null,
+        afterSha256: after?.sha256 ?? null,
+        afterSize: after?.size ?? null
+      }
+    })
     const record: ChangeRecord = {
-      version: 1,
+      version: 2,
       workspaceId,
       callId,
       sequence,
@@ -295,11 +315,6 @@ export class FileHistory {
       requestDigest: request?.digest ?? '',
       reply: request?.reply ?? null
     }
-    const blobs = new Map<string, Buffer>()
-    for (const change of changes) {
-      if (change.before !== null) blobs.set(blobId(repository.hash, change.before), change.before)
-      if (change.after !== null) blobs.set(blobId(repository.hash, change.after), change.after)
-    }
     await this.#write(repository, record, blobs)
     return record
   }
@@ -307,18 +322,21 @@ export class FileHistory {
   async read(workspaceId: string, callId: string): Promise<ChangeRecord | null> {
     if (!valid(callId)) throw new Error('Call id is invalid.')
     const repository = await this.#repository(workspaceId)
-    const raw = await this.#object(repository, `${reference(callId)}:meta.json`)
+    const raw = await this.#object(repository, `${reference(callId)}:meta.json.zst`)
     return raw === null ? null : asRecord(raw)
   }
 
   readBlob(workspaceId: string, oid: string): Promise<Buffer | null> {
     if (!/^[0-9a-f]{40,64}$/u.test(oid)) throw new Error('Object id is invalid.')
-    return this.#repository(workspaceId).then((repository) => this.#object(repository, oid))
+    return this.#repository(workspaceId).then(async (repository) => {
+      const raw = await this.#object(repository, oid)
+      return raw === null ? null : decodeBytes(raw)
+    })
   }
 
-  // Resolves a PREPARED record left behind by a crash. Both object ids are recorded, so the
-  // outcome is decidable by hashing what is on disk now: matching afterOid means the write landed,
-  // matching beforeOid means it did not, anything else is genuinely unknown and stays unrevertable
+  // Resolves a PREPARED record left behind by a crash using original SHA-256 and byte length.
+  // Matching the after identity means the write landed, matching before means it did not;
+  // anything else is genuinely unknown and stays unrevertable
   // unless the caller forces it. Never retried automatically.
   resolvePending(record: ChangeRecord): Promise<ChangeRecord> {
     return this.#withLock(record.workspaceId, () => this.#resolvePending(record))
@@ -334,10 +352,9 @@ export class FileHistory {
   // by a UI without taking the Workspace lock or amending records. The next revert persists it.
   async #statusOf(record: ChangeRecord): Promise<ChangeRecord> {
     if (record.status !== 'PREPARED') return record
-    const repository = await this.#repository(record.workspaceId)
-    const observed = await Promise.all(record.files.map((file) => currentOid(repository.hash, file.absolutePath)))
-    const after = record.files.every((file, index) => observed[index] === file.afterOid)
-    const before = record.files.every((file, index) => observed[index] === file.beforeOid)
+    const observed = await Promise.all(record.files.map(async (file) => identity(await read(file.absolutePath))))
+    const after = record.files.every((file, index) => sameContent(observed[index] ?? null, contentOf(file, 'after')))
+    const before = record.files.every((file, index) => sameContent(observed[index] ?? null, contentOf(file, 'before')))
     return { ...record, status: after ? 'COMMITTED' : before ? 'ABORTED' : 'UNKNOWN' }
   }
 
@@ -377,8 +394,8 @@ export class FileHistory {
   //
   // Preflight is a full simulation before anything is written, and it is all or nothing. Records
   // are walked newest first; each path carries an expected content id, starting from what is on
-  // disk now and becoming that record's beforeOid once applied. A record only applies if the
-  // expected id equals its afterOid, so reverting a Call whose file was changed afterwards -- by a
+  // disk now and becoming that record's before identity once applied. A record only applies if the
+  // expected identity equals its after identity, so reverting a Call whose file was changed afterwards -- by a
   // user, a terminal command, or by another Call the caller did not include -- reports a conflict
   // instead of writing over it. The old Core-side patch mechanism applied blindly whenever the
   // line count happened to match.
@@ -417,8 +434,8 @@ export class FileHistory {
 
   // Walks the requested records newest first and works out, per path, whether the revert can apply.
   // Each path carries an expected content id: it starts as what is on disk now and becomes that
-  // record's beforeOid once applied, so the chain is checked as a whole. A record only applies if
-  // the expected id equals its afterOid -- reverting a Call whose file changed afterwards, or
+  // record's before identity once applied, so the chain is checked as a whole. A record only applies if
+  // the expected identity equals its after identity -- reverting a Call whose file changed afterwards, or
   // skipping a Call in the middle of a chain, produces a conflict instead of an incoherent file.
   //
   // `resolve` decides whether a PREPARED record's resolution is persisted (revert) or merely
@@ -441,10 +458,9 @@ export class FileHistory {
       }
       records.push(await resolve(stored))
     }
-    const repository = await this.#repository(workspaceId)
     const ordered = [...records].sort((left, right) => right.sequence - left.sequence)
-    const expected = new Map<string, string | null>()
-    const target = new Map<string, { readonly rootPath: string; readonly oid: string | null }>()
+    const expected = new Map<string, ContentIdentity | null>()
+    const target = new Map<string, { readonly rootPath: string; readonly oid: string | null; readonly content: ContentIdentity | null }>()
     const touched = new Map<string, readonly string[]>()
     for (const record of ordered) {
       for (const file of record.files) {
@@ -460,11 +476,11 @@ export class FileHistory {
           conflicts.push({ callId: record.callId, path: file.absolutePath, reason: 'outside_workspace' })
           continue
         }
-        if (!expected.has(path)) expected.set(path, await currentOid(repository.hash, path))
+        if (!expected.has(path)) expected.set(path, identity(await read(path)))
         if (record.status === 'UNKNOWN') conflicts.push({ callId: record.callId, path, reason: 'unresolved' })
-        else if (expected.get(path) !== file.afterOid) conflicts.push({ callId: record.callId, path, reason: 'content_changed' })
-        expected.set(path, file.beforeOid)
-        target.set(path, { rootPath: file.rootPath, oid: file.beforeOid })
+        else if (!sameContent(expected.get(path) ?? null, contentOf(file, 'after'))) conflicts.push({ callId: record.callId, path, reason: 'content_changed' })
+        expected.set(path, contentOf(file, 'before'))
+        target.set(path, { rootPath: file.rootPath, oid: file.beforeOid, content: contentOf(file, 'before') })
         touched.set(record.callId, [...touched.get(record.callId) ?? [], path])
       }
     }
@@ -503,8 +519,10 @@ export class FileHistory {
     const actions = new Map<string, 'restored' | 'deleted'>()
     for (const [absolutePath, entry] of target) {
       const before = await read(absolutePath)
-      const after = entry.oid === null ? null : await this.#object(repository, entry.oid)
-      if (entry.oid !== null && after === null) throw new Error('A recorded object is missing from the history store.')
+      const compressed = entry.oid === null ? null : await this.#object(repository, entry.oid)
+      if (entry.oid !== null && compressed === null) throw new Error('A recorded object is missing from the history store.')
+      const after = compressed === null ? null : decodeBytes(compressed, entry.content?.size)
+      if (!sameContent(identity(after), entry.content)) throw new Error('A recorded object does not match its original content identity.')
       changes.push({ absolutePath, rootPath: entry.rootPath, before, after })
       actions.set(absolutePath, after === null ? 'deleted' : 'restored')
     }
@@ -580,9 +598,9 @@ export class FileHistory {
   // directory lock are what normally prevent contention, and this is what happens if either is
   // wrong, or if something outside this process touches the repository.
   //
-  // Status changes reuse the already stored blobs by object id and only add a new meta.json.
+  // Status changes reuse the already stored blobs by object id and only add a new meta.json.zst.
   async #write(repository: Repository, record: ChangeRecord, blobs: ReadonlyMap<string, Buffer>): Promise<void> {
-    const meta = Buffer.from(`${JSON.stringify(record, null, 2)}\n`, 'utf8')
+    const meta = encodeJson(record)
     const marks = new Map<string, number>()
     const parts: Buffer[] = []
     let mark = 1
@@ -601,10 +619,10 @@ export class FileHistory {
     // Chain onto whatever the ref holds now, both for a status change and for a retry that supersedes
     // an ABORTED attempt, so the superseded commit stays reachable until the ref is deleted.
     parts.push(Buffer.from(expected === null ? 'deleteall\n' : `from ${expected}\n`, 'utf8'))
-    parts.push(Buffer.from(`M 100644 :${metaMark} meta.json\n`, 'utf8'))
+    parts.push(Buffer.from(`M 100644 :${metaMark} meta.json.zst\n`, 'utf8'))
     for (const file of record.files) {
-      if (file.beforeOid !== null) parts.push(Buffer.from(`M 100644 ${entry(marks, file.beforeOid)} ${file.ordinal}.before\n`, 'utf8'))
-      if (file.afterOid !== null) parts.push(Buffer.from(`M 100644 ${entry(marks, file.afterOid)} ${file.ordinal}.after\n`, 'utf8'))
+      if (file.beforeOid !== null) parts.push(Buffer.from(`M 100644 ${entry(marks, file.beforeOid)} ${file.ordinal}.before.zst\n`, 'utf8'))
+      if (file.afterOid !== null) parts.push(Buffer.from(`M 100644 ${entry(marks, file.afterOid)} ${file.ordinal}.after.zst\n`, 'utf8'))
     }
     parts.push(Buffer.from('\ndone\n', 'utf8'))
     await git(repository.gitDir, ['fast-import', '--done', '--quiet'], Buffer.concat(parts))
@@ -675,6 +693,12 @@ interface Repository {
 async function openRepository(gitDir: string): Promise<Repository> {
   await mkdir(dirname(gitDir), { recursive: true })
   const existing = await run('git', ['--git-dir', gitDir, 'rev-parse', '--show-object-format'])
+  if (existing.code === 0) {
+    const version = await git(gitDir, ['config', '--get', 'lens.storageVersion']).catch(() => Buffer.alloc(0))
+    if (version.toString('utf8').trim() !== '2') {
+      throw new Error('Unsupported file history storage format; use a new state directory.')
+    }
+  }
   if (existing.code !== 0) {
     // sha256 is preferable and costs nothing here because this repository never interoperates with
     // any other. git older than 2.29 rejects the flag, so fall back to the default format.
@@ -686,6 +710,7 @@ async function openRepository(gitDir: string): Promise<Repository> {
     // Automatic gc in a long running server can repack at unpredictable moments; retention runs on
     // the Executor's own schedule instead.
     await git(gitDir, ['config', 'gc.auto', '0'])
+    await git(gitDir, ['config', 'lens.storageVersion', '2'])
   }
   const format = (existing.code === 0 ? existing : await run('git', ['--git-dir', gitDir, 'rev-parse', '--show-object-format'])).stdout.toString('utf8').trim()
   if (format !== 'sha1' && format !== 'sha256') throw new Error(`Unsupported Git object format '${format}'.`)
@@ -698,9 +723,20 @@ function blobId(hash: 'sha1' | 'sha256', bytes: Buffer): string {
   return createHash(hash).update(Buffer.concat([Buffer.from(`blob ${bytes.byteLength}\0`, 'utf8'), bytes])).digest('hex')
 }
 
-async function currentOid(hash: 'sha1' | 'sha256', path: string): Promise<string | null> {
-  const bytes = await read(path)
-  return bytes === null ? null : blobId(hash, bytes)
+interface ContentIdentity { readonly sha256: string; readonly size: number }
+
+function identity(bytes: Buffer | null): ContentIdentity | null {
+  return bytes === null ? null : { sha256: createHash('sha256').update(bytes).digest('hex'), size: bytes.length }
+}
+
+function contentOf(file: FileChange, side: 'before' | 'after'): ContentIdentity | null {
+  const sha256 = file[`${side}Sha256`]
+  const size = file[`${side}Size`]
+  return sha256 === null || size === null ? null : { sha256, size }
+}
+
+function sameContent(left: ContentIdentity | null, right: ContentIdentity | null): boolean {
+  return left === null || right === null ? left === right : left.sha256 === right.sha256 && left.size === right.size
 }
 
 function entry(marks: ReadonlyMap<string, number>, oid: string): string {
@@ -748,24 +784,36 @@ function run(command: string, args: readonly string[], input?: Buffer): Promise<
 }
 
 function asRecord(raw: Buffer): ChangeRecord {
-  const value: unknown = JSON.parse(raw.toString('utf8'))
+  const value = decodeJson(raw)
   if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('A history record is invalid.')
   const fields = value as Readonly<Record<string, unknown>>
-  const valid = fields.version === 1
-    && typeof fields.callId === 'string'
+  if (fields.version !== 2) throw new Error('Unsupported file history record format.')
+  const valid = typeof fields.callId === 'string'
     && typeof fields.workspaceId === 'string'
-    && typeof fields.sequence === 'number'
-    && typeof fields.status === 'string'
+    && Number.isSafeInteger(fields.sequence) && Number(fields.sequence) > 0
+    && ['PREPARED', 'COMMITTED', 'ABORTED', 'UNKNOWN'].includes(String(fields.status))
     && Array.isArray(fields.files)
-    && (fields.requestDigest === undefined || typeof fields.requestDigest === 'string')
+    && fields.files.every(isFileChange)
+    && typeof fields.requestDigest === 'string'
+    && (fields.reply === null || isReply(fields.reply))
   if (!valid) throw new Error('A history record is invalid.')
-  // requestDigest/reply are optional in stored JSON: a record written before idempotency was recorded
-  // simply has no replay information, which disables the replay path rather than breaking it.
-  return {
-    ...value as ChangeRecord,
-    requestDigest: typeof fields.requestDigest === 'string' ? fields.requestDigest : '',
-    reply: isReply(fields.reply) ? fields.reply : null
+  return value as ChangeRecord
+}
+
+function isFileChange(value: unknown): boolean {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
+  const file = value as Record<string, unknown>
+  if (!Number.isSafeInteger(file.ordinal) || Number(file.ordinal) < 0 || typeof file.absolutePath !== 'string'
+    || typeof file.rootPath !== 'string' || typeof file.existedBefore !== 'boolean') return false
+  for (const side of ['before', 'after']) {
+    const oid = file[`${side}Oid`]
+    const hash = file[`${side}Sha256`]
+    const size = file[`${side}Size`]
+    if (oid === null) { if (hash !== null || size !== null) return false }
+    else if (typeof oid !== 'string' || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(oid)
+      || typeof hash !== 'string' || !/^[0-9a-f]{64}$/u.test(hash) || !Number.isSafeInteger(size) || Number(size) < 0) return false
   }
+  return file.existedBefore === (file.beforeOid !== null)
 }
 
 function isReply(value: unknown): value is ReplyValue {
