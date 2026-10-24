@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import childProcess from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdtemp, mkdir, readFile, rm, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
+import { syncBuiltinESMExports } from 'node:module'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { FileHistory } from './history.ts'
-import { decodeBytes, decodeJson, encodeJson } from './storage-codec.ts'
+import { encodeBytes, encodeJson } from './storage-codec.ts'
 
 async function setup(t: TestContext) {
   const directory = await mkdtemp(join(tmpdir(), 'lens-history-'))
@@ -22,7 +24,7 @@ async function setup(t: TestContext) {
   return { history, root, path, gitDir, git, prepare, validate }
 }
 
-test('history stores zstd Git blobs and resolves prepared writes using original bytes, including deletion', async t => {
+test('history stores native Git blobs and resolves prepared writes using original bytes, including deletion', async t => {
   const { history, path, git, prepare } = await setup(t)
   const before = Buffer.from([0, 255, 10, 128, 1])
   const after = Buffer.from('A new body\0'.repeat(200))
@@ -30,14 +32,14 @@ test('history stores zstd Git blobs and resolves prepared writes using original 
   const record = await prepare('write', before, after)
   const file = record.files[0]
   assert.ok(file?.afterOid && file.beforeOid)
-  assert.equal(record.version, 2)
-  assert.equal(file.afterSha256, createHash('sha256').update(after).digest('hex'))
-  assert.equal(file.afterSize, after.length)
+  assert.equal(record.version, 3)
+  assert.equal(file.afterOid, git(['hash-object', '--stdin'], after).toString().trim())
   const stored = git(['cat-file', 'blob', file.afterOid])
-  assert.deepEqual(decodeBytes(stored), after)
-  assert.notDeepEqual(stored, after)
+  assert.deepEqual(stored, after)
+  assert.deepEqual(git(['show', 'refs/lens/calls/write:0.before']), before)
   assert.deepEqual(await history.readBlob('workspace', file.beforeOid), before)
-  assert.deepEqual(decodeJson(git(['show', 'refs/lens/calls/write:meta.json.zst'])), record)
+  const metadata: unknown = JSON.parse(git(['show', 'refs/lens/calls/write:meta.json']).toString('utf8'))
+  assert.deepEqual(metadata, record)
   assert.equal((await history.describe('workspace', ['write'], target => Promise.resolve(target))).calls[0]?.status, 'ABORTED')
   assert.equal((await history.read('workspace', 'write'))?.status, 'PREPARED')
   await writeFile(path, after)
@@ -103,9 +105,9 @@ test('empty content stays distinct from an absent file through pending recovery 
 test('history rejects legacy storage and unsupported record versions without rewriting them', async t => {
   const { history, gitDir, git, prepare } = await setup(t)
   const record = await prepare('first', null, Buffer.from('data'))
-  const legacy = encodeJson({ ...record, version: 1 })
+  const legacy = Buffer.from(JSON.stringify({ ...record, version: 1 }))
   const metaOid = git(['hash-object', '-w', '--stdin'], legacy).toString().trim()
-  const tree = git(['mktree'], Buffer.from(`100644 blob ${metaOid}\tmeta.json.zst\n`)).toString().trim()
+  const tree = git(['mktree'], Buffer.from(`100644 blob ${metaOid}\tmeta.json\n`)).toString().trim()
   const commit = git(['-c', 'user.name=Storage Test', '-c', 'user.email=test@localhost', 'commit-tree', tree, '-m', 'legacy']).toString().trim()
   git(['update-ref', 'refs/lens/calls/first', commit])
   await assert.rejects(history.read('workspace', 'first'), /Unsupported file history record/u)
@@ -113,4 +115,74 @@ test('history rejects legacy storage and unsupported record versions without rew
   const reopened = new FileHistory(history.stateRoot)
   await assert.rejects(reopened.read('workspace', 'first'), /Unsupported file history storage/u)
   assert.equal(execFileSync('git', ['--git-dir', gitDir, 'rev-parse', 'refs/lens/calls/first']).toString().trim(), commit)
+})
+
+test('native history rejects zstd version 2 before reading or mutating its records', async t => {
+  const { history, gitDir, git, prepare, path, root, validate } = await setup(t)
+  const raw = Buffer.from('previous zstd history')
+  const record = await prepare('stored', null, raw)
+  const compressedOid = git(['hash-object', '-w', '--stdin'], encodeBytes(raw)).toString().trim()
+  const metadata = encodeJson({ ...record, version: 2, files: [{ ...record.files[0],
+    afterOid: compressedOid, beforeSha256: null, beforeSize: null,
+    afterSha256: createHash('sha256').update(raw).digest('hex'), afterSize: raw.length
+  }] })
+  const metaOid = git(['hash-object', '-w', '--stdin'], metadata).toString().trim()
+  const tree = git(['mktree'], Buffer.from(`100644 blob ${compressedOid}\t0.after.zst\n100644 blob ${metaOid}\tmeta.json.zst\n`)).toString().trim()
+  const commit = git(['-c', 'user.name=Storage Test', '-c', 'user.email=test@localhost', 'commit-tree', tree, '-m', 'zstd history']).toString().trim()
+  git(['update-ref', 'refs/lens/calls/stored', commit])
+  git(['config', 'lens.storageVersion', '2'])
+  const previousConfig = await readFile(join(gitDir, 'config'))
+  const previousSequence = await readFile(join(gitDir, '..', 'sequence'))
+  const reopened = new FileHistory(history.stateRoot)
+  const rejectFormat = /Unsupported file history storage format/u
+  await assert.rejects(reopened.read('workspace', 'stored'), rejectFormat)
+  await assert.rejects(reopened.readBlob('workspace', compressedOid), rejectFormat)
+  await assert.rejects(reopened.replay('workspace', 'stored', 'stored'), rejectFormat)
+  await assert.rejects(reopened.describe('workspace', ['stored'], validate), rejectFormat)
+  await assert.rejects(reopened.revert('workspace', ['stored'], 'revert', true, validate), rejectFormat)
+  await assert.rejects(reopened.prepare('workspace', 'new', [{ absolutePath: path, rootPath: root, before: null, after: raw }]), rejectFormat)
+  await assert.rejects(reopened.delete('workspace', ['stored']), rejectFormat)
+  assert.deepEqual(await readFile(join(gitDir, 'config')), previousConfig)
+  assert.deepEqual(await readFile(join(gitDir, '..', 'sequence')), previousSequence)
+  assert.equal(git(['rev-parse', 'refs/lens/calls/stored']).toString().trim(), commit)
+  assert.deepEqual(git(['cat-file', 'blob', metaOid]), metadata)
+  // Even a wrongly changed marker must not turn a zstd tree into "missing history".
+  git(['config', 'lens.storageVersion', '3'])
+  await assert.rejects(new FileHistory(history.stateRoot).read('workspace', 'stored'), /unsupported or damaged layout/u)
+})
+
+test('Git GC prunes deleted call blobs while keeping retained native history readable', async t => {
+  const { history, git, prepare } = await setup(t)
+  const removed = await prepare('removed', null, Buffer.from('unreferenced snapshot'))
+  const retained = await prepare('retained', null, Buffer.from('retained snapshot'))
+  await history.markCommitted(removed)
+  await history.markCommitted(retained)
+  const removedOid = removed.files[0]?.afterOid
+  const retainedOid = retained.files[0]?.afterOid
+  assert.ok(removedOid && retainedOid)
+  assert.deepEqual(await history.delete('workspace', ['removed']), { deleted: 1, missing: 0 })
+  assert.throws(() => git(['cat-file', '-e', removedOid]), /Command failed/u)
+  assert.deepEqual(await history.readBlob('workspace', retainedOid), Buffer.from('retained snapshot'))
+  assert.equal(git(['for-each-ref', '--format=%(refname)', 'refs/lens/staging/']).toString(), '')
+})
+
+test('history reads metadata from one immutable commit when a call ref changes concurrently', async t => {
+  const { history, git, prepare } = await setup(t)
+  const expected = await prepare('original', null, Buffer.from('original snapshot'))
+  await prepare('replacement', null, Buffer.from('replacement snapshot'))
+  const replacement = git(['rev-parse', 'refs/lens/calls/replacement']).toString().trim()
+  const originalSpawn = childProcess.spawn
+  let moved = false
+  const mock = t.mock.method(childProcess, 'spawn', (...args: Parameters<typeof childProcess.spawn>) => {
+    if (!moved && args[1].includes('cat-file')) {
+      moved = true
+      git(['update-ref', 'refs/lens/calls/original', replacement])
+    }
+    return originalSpawn(...args)
+  })
+  syncBuiltinESMExports()
+  try {
+    assert.deepEqual(await history.read('workspace', 'original'), expected)
+    assert.equal(moved, true)
+  } finally { mock.mock.restore(); syncBuiltinESMExports() }
 })
