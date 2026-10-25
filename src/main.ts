@@ -507,6 +507,7 @@ function identitySummary(): ObjectValue {
     component: identity.component,
     software_version: identity.softwareVersion,
     protocols: { ...identity.protocols },
+    protocol_digests: { ...identity.protocolDigests },
     pid: process.pid
   }
 }

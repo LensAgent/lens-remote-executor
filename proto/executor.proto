@@ -51,6 +51,9 @@ message IdentityResponse {
   map<string, int32> protocols = 3;
   int32 pid = 4;
   string status = 5;
+  // SHA-256 of the loaded UTF-8 protocol source, normalizing CRLF to LF.
+  // Optional for older builds; absence does not establish protocol-file equality.
+  map<string, string> protocol_digests = 6;
 }
 
 // Graceful stop as a component control path rather than an OS signal. Served without client
@@ -64,6 +67,7 @@ message ShutdownResponse {
   string software_version = 3;
   map<string, int32> protocols = 4;
   int32 pid = 5;
+  map<string, string> protocol_digests = 6;
 }
 
 message ReadFileRequest {
