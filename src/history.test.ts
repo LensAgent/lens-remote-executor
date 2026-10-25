@@ -238,7 +238,7 @@ for (const failure of ['first-write', 'second-write', 'observe', 'persist', 'aft
   })
 }
 
-test('history initializes sequence only for a new repository and rejects corrupt or exhausted counters', async t => {
+test('history initializes an empty sequence and rejects corrupt, exhausted or missing counters over existing history', async t => {
   const { history, gitDir, prepare, path, root } = await setup(t)
   assert.equal(await history.read('workspace', 'absent'), null)
   assert.equal(await history.readBlob('workspace', 'a'.repeat(64)), null)
@@ -259,6 +259,46 @@ test('history initializes sequence only for a new repository and rejects corrupt
   await assert.rejects(readFile(counter), { code: 'ENOENT' })
   await writeFile(counter, '1\n')
   assert.equal((await next()).sequence, 2)
+})
+
+test('history initializes after restart when repository creation preceded an interrupted first counter write', async t => {
+  const { history, gitDir, git, prepare, path, root } = await setup(t)
+  const counter = join(gitDir, '..', 'sequence')
+  const originalRename = fs.rename
+  const failure = new Error('first counter write interrupted')
+  const rename = t.mock.method(fs, 'rename', (...args: Parameters<typeof fs.rename>) => {
+    if (args[1] === counter) throw failure
+    return originalRename(...args)
+  })
+  syncBuiltinESMExports()
+  try { await assert.rejects(prepare('interrupted', null, Buffer.from('first')), error => error === failure) }
+  finally { rename.mock.restore(); syncBuiltinESMExports() }
+  assert.equal(git(['config', '--get', 'lens.storageVersion']).toString().trim(), '3')
+  assert.equal(git(['for-each-ref', '--format=%(refname)', 'refs/lens/']).toString(), '')
+  await assert.rejects(readFile(counter), { code: 'ENOENT' })
+  const reopened = new FileHistory(history.stateRoot)
+  const next = () => reopened.prepare('workspace', 'first', [{ absolutePath: path, rootPath: root, before: null, after: Buffer.from('first') }])
+  await writeFile(counter, 'broken')
+  await assert.rejects(next(), /sequence is corrupt/u)
+  assert.equal(await readFile(counter, 'utf8'), 'broken')
+  await unlink(counter)
+  assert.equal((await next()).sequence, 1)
+  assert.equal(await readFile(counter, 'utf8'), '1\n')
+})
+
+test('missing sequence cannot be initialized over staging history after restart', async t => {
+  const { history, gitDir, git, prepare, path, root } = await setup(t)
+  await prepare('first', null, Buffer.from('first'))
+  const commit = git(['rev-parse', 'refs/lens/calls/first']).toString().trim()
+  git(['update-ref', 'refs/lens/staging/first', commit])
+  git(['update-ref', '-d', 'refs/lens/calls/first'])
+  const counter = join(gitDir, '..', 'sequence')
+  await unlink(counter)
+  const reopened = new FileHistory(history.stateRoot)
+  await assert.rejects(reopened.prepare('workspace', 'next', [{ absolutePath: path, rootPath: root, before: null, after: Buffer.from('next') }]), /sequence is missing/u)
+  await assert.rejects(readFile(counter), { code: 'ENOENT' })
+  assert.equal(git(['rev-parse', 'refs/lens/staging/first']).toString().trim(), commit)
+  assert.equal(git(['for-each-ref', '--format=%(refname)', 'refs/lens/calls/']).toString(), '')
 })
 
 test('history sequence read errors are propagated without replacing the counter', async t => {

@@ -673,14 +673,19 @@ export class FileHistory {
   async #nextSequence(workspaceId: string, repository: Repository): Promise<number> {
     const path = resolve(this.stateRoot, 'workspaces', workspaceId, 'sequence')
     const stored = await read(path)
-    if (stored === null && !repository.newlyCreated) throw new Error('File history sequence is missing from an existing repository.')
+    if (stored === null) {
+      // Repository initialization may have completed before the first counter
+      // write was interrupted. Only an empty history can safely start at one;
+      // staging refs also preserve attempts whose publication was interrupted.
+      const refs = await git(repository.gitDir, ['for-each-ref', '--format=%(refname)', 'refs/lens/calls/', 'refs/lens/staging/'])
+      if (refs.toString('utf8').trim() !== '') throw new Error('File history sequence is missing from a nonempty history repository.')
+    }
     const source = stored?.toString('utf8')
     const current = source === undefined ? 0 : /^[1-9][0-9]*\n?$/u.test(source) ? Number(source) : NaN
     if (!Number.isSafeInteger(current)) throw new Error('File history sequence is corrupt.')
     if (current >= Number.MAX_SAFE_INTEGER) throw new Error('File history sequence is exhausted.')
     const value = current + 1
     await writeAtomic(path, Buffer.from(`${value}\n`, 'utf8'))
-    repository.newlyCreated = false
     return value
   }
 }
@@ -688,7 +693,6 @@ export class FileHistory {
 interface Repository {
   readonly gitDir: string
   readonly hash: 'sha1' | 'sha256'
-  newlyCreated: boolean
 }
 
 async function openRepository(gitDir: string): Promise<Repository> {
@@ -715,7 +719,7 @@ async function openRepository(gitDir: string): Promise<Repository> {
   }
   const format = (existing.code === 0 ? existing : await run('git', ['--git-dir', gitDir, 'rev-parse', '--show-object-format'])).stdout.toString('utf8').trim()
   if (format !== 'sha1' && format !== 'sha256') throw new Error(`Unsupported Git object format '${format}'.`)
-  return { gitDir, hash: format, newlyCreated: existing.code !== 0 }
+  return { gitDir, hash: format }
 }
 
 // Git's object id is the hash of "blob <byte length>\0" followed by the content, so the id of
