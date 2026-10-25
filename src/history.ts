@@ -277,7 +277,7 @@ export class FileHistory {
   async #prepare(workspaceId: string, callId: string, changes: readonly PendingChange[], request: { readonly digest: string; readonly reply: ReplyValue } | null): Promise<ChangeRecord> {
     if (!valid(callId)) throw new Error('Call id is invalid.')
     const repository = await this.#repository(workspaceId)
-    const sequence = await this.#nextSequence(workspaceId)
+    const sequence = await this.#nextSequence(workspaceId, repository)
     const files = changes.map((change, ordinal) => ({
       ordinal,
       absolutePath: change.absolutePath,
@@ -308,6 +308,7 @@ export class FileHistory {
 
   async read(workspaceId: string, callId: string): Promise<ChangeRecord | null> {
     if (!valid(callId)) throw new Error('Call id is invalid.')
+    if (!await exists(this.#gitDir(workspaceId))) return null
     const repository = await this.#repository(workspaceId)
     const commit = await this.#refValue(repository, reference(callId))
     if (commit === null) return null
@@ -316,8 +317,9 @@ export class FileHistory {
     return asRecord(raw)
   }
 
-  readBlob(workspaceId: string, oid: string): Promise<Buffer | null> {
+  async readBlob(workspaceId: string, oid: string): Promise<Buffer | null> {
     if (!/^[0-9a-f]{40,64}$/u.test(oid)) throw new Error('Object id is invalid.')
+    if (!await exists(this.#gitDir(workspaceId))) return null
     return this.#repository(workspaceId).then((repository) => this.#object(repository, oid))
   }
 
@@ -667,11 +669,17 @@ export class FileHistory {
   // Per-Workspace monotonic sequence, used to order a revert without depending on Core's clock or
   // on the order the caller listed Call ids in. Callers hold the Workspace lock, so the
   // read-increment-write needs no further coordination inside this process.
-  async #nextSequence(workspaceId: string): Promise<number> {
+  async #nextSequence(workspaceId: string, repository: Repository): Promise<number> {
     const path = resolve(this.stateRoot, 'workspaces', workspaceId, 'sequence')
-    const current = Number.parseInt(await readOrEmpty(path), 10)
-    const value = Number.isSafeInteger(current) && current > 0 ? current + 1 : 1
+    const stored = await read(path)
+    if (stored === null && !repository.newlyCreated) throw new Error('File history sequence is missing from an existing repository.')
+    const source = stored?.toString('utf8')
+    const current = source === undefined ? 0 : /^[1-9][0-9]*\n?$/u.test(source) ? Number(source) : NaN
+    if (!Number.isSafeInteger(current)) throw new Error('File history sequence is corrupt.')
+    if (current >= Number.MAX_SAFE_INTEGER) throw new Error('File history sequence is exhausted.')
+    const value = current + 1
     await writeAtomic(path, Buffer.from(`${value}\n`, 'utf8'))
+    repository.newlyCreated = false
     return value
   }
 }
@@ -679,6 +687,7 @@ export class FileHistory {
 interface Repository {
   readonly gitDir: string
   readonly hash: 'sha1' | 'sha256'
+  newlyCreated: boolean
 }
 
 async function openRepository(gitDir: string): Promise<Repository> {
@@ -705,7 +714,7 @@ async function openRepository(gitDir: string): Promise<Repository> {
   }
   const format = (existing.code === 0 ? existing : await run('git', ['--git-dir', gitDir, 'rev-parse', '--show-object-format'])).stdout.toString('utf8').trim()
   if (format !== 'sha1' && format !== 'sha256') throw new Error(`Unsupported Git object format '${format}'.`)
-  return { gitDir, hash: format }
+  return { gitDir, hash: format, newlyCreated: existing.code !== 0 }
 }
 
 // Git's object id is the hash of "blob <byte length>\0" followed by the content, so the id of
@@ -804,10 +813,6 @@ async function read(path: string): Promise<Buffer | null> {
     if (missing(error)) return null
     throw error
   }
-}
-
-async function readOrEmpty(path: string): Promise<string> {
-  return (await read(path))?.toString('utf8') ?? ''
 }
 
 async function remove(path: string): Promise<void> {

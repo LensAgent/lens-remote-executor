@@ -237,3 +237,43 @@ for (const failure of ['first-write', 'second-write', 'observe', 'persist', 'aft
     }
   })
 }
+
+test('history initializes sequence only for a new repository and rejects corrupt or exhausted counters', async t => {
+  const { history, gitDir, prepare, path, root } = await setup(t)
+  assert.equal(await history.read('workspace', 'absent'), null)
+  assert.equal(await history.readBlob('workspace', 'a'.repeat(64)), null)
+  const first = await prepare('first', null, Buffer.from('first'))
+  assert.equal(first.sequence, 1)
+  const counter = join(gitDir, '..', 'sequence')
+  const reopened = new FileHistory(history.stateRoot)
+  const next = () => reopened.prepare('workspace', 'next', [{ absolutePath: path, rootPath: root, before: null, after: Buffer.from('next') }])
+  for (const value of ['', '0\n', '-1\n', 'no-number', '12garbage', '1\n\n', '9007199254740992\n', '9007199254740991\n']) {
+    await writeFile(counter, value)
+    await assert.rejects(next(), /sequence is (corrupt|exhausted)/u)
+    assert.equal(await readFile(counter, 'utf8'), value)
+    assert.equal(await history.read('workspace', 'next'), null)
+  }
+  await unlink(counter)
+  await assert.rejects(next(), /sequence is missing/u)
+  await assert.rejects(prepare('cached', null, Buffer.from('cached')), /sequence is missing/u)
+  await assert.rejects(readFile(counter), { code: 'ENOENT' })
+  await writeFile(counter, '1\n')
+  assert.equal((await next()).sequence, 2)
+})
+
+test('history sequence read errors are propagated without replacing the counter', async t => {
+  const { history, gitDir, prepare } = await setup(t)
+  await prepare('first', null, Buffer.from('first'))
+  const counter = join(gitDir, '..', 'sequence')
+  const originalRead = fs.readFile
+  const failure = Object.assign(new Error('injected counter read failure'), { code: 'EACCES' })
+  const read = t.mock.method(fs, 'readFile', (...args: Parameters<typeof fs.readFile>) => {
+    if (args[0] === counter) throw failure
+    return originalRead(...args)
+  })
+  syncBuiltinESMExports()
+  try { await assert.rejects(prepare('second', null, Buffer.from('second')), error => error === failure) }
+  finally { read.mock.restore(); syncBuiltinESMExports() }
+  assert.equal(await readFile(counter, 'utf8'), '1\n')
+  assert.equal(await history.read('workspace', 'second'), null)
+})
