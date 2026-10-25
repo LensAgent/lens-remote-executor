@@ -2,9 +2,10 @@ import { RequestError } from './request-error.js'
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { unlinkSync } from 'node:fs'
-import { access, mkdir, open, readFile, unlink } from 'node:fs/promises'
+import { access, mkdir, open, readFile, readdir, unlink } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { writeAtomic } from './filesystem.js'
+import type { IdleMaintenance } from './idle-maintenance.js'
 
 // Executor-local Git-backed File History.
 //
@@ -133,8 +134,20 @@ export class FileHistory {
   readonly #locks = new Map<string, Promise<void>>()
   readonly #inflight = new Map<string, Promise<unknown>>()
   readonly #paths = new Map<string, Promise<void>>()
+  readonly #tracked = new Set<string>()
 
-  constructor(readonly stateRoot: string) {}
+  constructor(readonly stateRoot: string, readonly maintenance?: IdleMaintenance) {}
+
+  /** Register existing stores so a restart cannot strand unreferenced objects. */
+  async initialize(): Promise<void> {
+    if (this.maintenance === undefined) return
+    let entries
+    try { entries = await readdir(resolve(this.stateRoot, 'workspaces'), { withFileTypes: true }) }
+    catch (error) { if (missing(error)) return; throw error }
+    for (const entry of entries) {
+      if (entry.isDirectory() && !entry.isSymbolicLink() && validWorkspace(entry.name) && await exists(this.#gitDir(entry.name))) this.#touchWorkspace(entry.name)
+    }
+  }
 
   // Single writer per state directory. Two Executor processes sharing one EXECUTOR_STATE_DIR would
   // interleave ref updates and sequence numbers with nothing coordinating them, so the second one
@@ -278,9 +291,8 @@ export class FileHistory {
   }
 
   // Drops the history for the given Calls. Deleting the ref is what makes the recorded objects
-  // unreachable; `git gc` is what actually frees them, and nothing else runs it (automatic gc is
-  // disabled), so it runs here. Core drives this from its own controlled cleanup: the Executor
-  // never expires history on its own, so a Call stays revertable until Core says otherwise.
+  // unreachable. Physical reclamation runs through the process's idle maintenance
+  // queue, not in the RPC. Core alone decides which Calls stop being revertable.
   delete(workspaceId: string, callIds: readonly string[]): Promise<{ readonly deleted: number; readonly missing: number }> {
     return this.#withLock(workspaceId, () => this.#delete(workspaceId, callIds))
   }
@@ -320,6 +332,7 @@ export class FileHistory {
   async read(workspaceId: string, callId: string): Promise<ChangeRecord | null> {
     if (!valid(callId)) throw new RequestError('Call id is invalid.')
     if (!await exists(this.#gitDir(workspaceId))) return null
+    this.#touchWorkspace(workspaceId)
     const repository = await this.#repository(workspaceId)
     const commit = await this.#refValue(repository, reference(callId))
     if (commit === null) return null
@@ -331,6 +344,7 @@ export class FileHistory {
   async readBlob(workspaceId: string, oid: string): Promise<Buffer | null> {
     if (!/^[0-9a-f]{40,64}$/u.test(oid)) throw new RequestError('Object id is invalid.')
     if (!await exists(this.#gitDir(workspaceId))) return null
+    this.#touchWorkspace(workspaceId)
     return this.#repository(workspaceId).then((repository) => this.#object(repository, oid))
   }
 
@@ -570,19 +584,40 @@ export class FileHistory {
       .split('\n').filter((line) => line.length > 0)
     const commands = [...removable.map((callId) => `delete ${reference(callId)}\n`), ...staging.map((ref) => `delete ${ref}\n`)].join('')
     await git(repository.gitDir, ['update-ref', '--stdin'], Buffer.from(commands, 'utf8'))
-    // Also collects the commits orphaned by status transitions (see #write), and packs refs.
-    await git(repository.gitDir, ['gc', '--prune=now', '--quiet'])
     return { deleted: removable.length, missing: callIds.length - removable.length }
+  }
+
+  #touchWorkspace(workspaceId: string, wrote = false): void {
+    const maintenance = this.maintenance
+    if (maintenance === undefined) return
+    const key = this.#gitDir(workspaceId)
+    if (!this.#tracked.has(key)) {
+      this.#tracked.add(key)
+      maintenance.track(key, current => this.#withLock(workspaceId, async () => {
+        // Recheck after waiting for a writer: work queued since the idle check
+        // invalidates this pass. Once GC starts, retain the mutex until it ends.
+        if (!current()) return false
+        if (!await exists(key)) return true
+        const repository = await openRepository(key, false)
+        if (!current()) return false
+        await git(repository.gitDir, ['gc', '--prune=now', '--quiet'])
+        return true
+      }, true))
+    }
+    maintenance.touch(key, wrote)
   }
 
   // Serializes everything that mutates one Workspace's history: sequence allocation, record writes,
   // status transitions, revert and gc. `git fast-import` sets refs without compare-and-swap, so
   // ordering has to come from here. Combined with lock(), one Workspace has exactly one writer.
   // Reads (read/readBlob) are left unlocked -- Git object reads are safe against concurrent writes.
-  #withLock<T>(workspaceId: string, action: () => Promise<T>): Promise<T> {
+  #withLock<T>(workspaceId: string, action: () => Promise<T>, background = false): Promise<T> {
     if (!validWorkspace(workspaceId)) return Promise.reject(new RequestError('Workspace id is invalid.'))
+    if (!background) this.#touchWorkspace(workspaceId, true)
     const previous = this.#locks.get(workspaceId) ?? Promise.resolve()
-    const next = previous.then(action, action)
+    const next = previous.then(action, action).finally(() => {
+      if (!background) this.maintenance?.touch(this.#gitDir(workspaceId))
+    })
     this.#locks.set(workspaceId, next.then(() => undefined, () => undefined))
     return next
   }
@@ -705,8 +740,8 @@ interface Repository {
   readonly hash: 'sha1' | 'sha256'
 }
 
-async function openRepository(gitDir: string): Promise<Repository> {
-  await mkdir(dirname(gitDir), { recursive: true })
+async function openRepository(gitDir: string, create = true): Promise<Repository> {
+  if (create) await mkdir(dirname(gitDir), { recursive: true })
   const existing = await run('git', ['--git-dir', gitDir, 'rev-parse', '--show-object-format'])
   if (existing.code === 0) {
     const version = await run('git', ['--git-dir', gitDir, 'config', '--get', 'lens.storageVersion'])
@@ -715,6 +750,7 @@ async function openRepository(gitDir: string): Promise<Repository> {
     }
   }
   if (existing.code !== 0) {
+    if (!create) throw new Error('File history repository is unavailable for maintenance.')
     // sha256 is preferable and costs nothing here because this repository never interoperates with
     // any other. git older than 2.29 rejects the flag, so fall back to the default format.
     const sha256 = await run('git', ['init', '--bare', '--quiet', '--object-format=sha256', gitDir])

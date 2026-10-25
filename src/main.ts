@@ -278,8 +278,10 @@ const files = new Proxy(defaultFiles, {
 // edit_file/patch_file whose change cannot be recorded fails instead of silently producing an
 // unrevertable change.
 const stateDir = resolve(process.env.EXECUTOR_STATE_DIR ?? 'executor-state')
-const history = new FileHistory(stateDir)
+const maintenance = new IdleMaintenance()
+const history = new FileHistory(stateDir, maintenance)
 await history.lock()
+await history.initialize()
 const historyIdentity = await history.identity()
 if (process.env.EXECUTOR_STATE_DIR === undefined) {
   // The default is relative to cwd, so starting the Executor from a different directory silently
@@ -289,7 +291,6 @@ if (process.env.EXECUTOR_STATE_DIR === undefined) {
 }
 const access = await ExecutorAccess.load(resolve(process.env.EXECUTOR_PAIR_PATH ?? 'config/pair.json'))
 const auditDirectory = resolve(process.env.EXECUTOR_AUDIT_DIR ?? 'audit')
-const maintenance = new IdleMaintenance()
 const audit = await AuditLog.create(auditDirectory, maintenance)
 const evidence = new EvidenceStore(resolve(process.env.EXECUTOR_EVIDENCE_DIR ?? 'evidence'), maintenance)
 await evidence.initialize()

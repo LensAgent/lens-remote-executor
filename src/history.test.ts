@@ -10,14 +10,15 @@ import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { FileHistory } from './history.ts'
 import { RequestError } from './request-error.ts'
+import { IdleMaintenance } from './idle-maintenance.ts'
 import { encodeBytes, encodeJson } from './storage-codec.ts'
 
-async function setup(t: TestContext) {
+async function setup(t: TestContext, maintenance?: IdleMaintenance) {
   const directory = await mkdtemp(join(tmpdir(), 'lens-history-'))
-  t.after(() => rm(directory, { recursive: true, force: true }))
+  t.after(async () => { await maintenance?.close(); await rm(directory, { recursive: true, force: true }) })
   const root = join(directory, 'files')
   await mkdir(root)
-  const history = new FileHistory(join(directory, 'state'))
+  const history = new FileHistory(join(directory, 'state'), maintenance)
   const path = join(root, 'target.txt')
   const gitDir = join(history.stateRoot, 'workspaces', 'workspace', 'history.git')
   const git = (args: string[], input?: Buffer) => execFileSync('git', ['--git-dir', gitDir, ...args], { input, windowsHide: true })
@@ -154,7 +155,9 @@ test('native history rejects zstd version 2 before reading or mutating its recor
 })
 
 test('Git GC prunes deleted call blobs while keeping retained native history readable', async t => {
-  const { history, git, prepare } = await setup(t)
+  let clock = 0
+  const maintenance = new IdleMaintenance({ now: () => clock, idleMs: 30 })
+  const { history, git, prepare } = await setup(t, maintenance)
   const removed = await prepare('removed', null, Buffer.from('unreferenced snapshot'))
   const retained = await prepare('retained', null, Buffer.from('retained snapshot'))
   await history.markCommitted(removed)
@@ -163,6 +166,13 @@ test('Git GC prunes deleted call blobs while keeping retained native history rea
   const retainedOid = retained.files[0]?.afterOid
   assert.ok(removedOid && retainedOid)
   assert.deepEqual(await history.delete('workspace', ['removed']), { deleted: 1, missing: 0 })
+  assert.equal(await history.read('workspace', 'removed'), null)
+  assert.deepEqual(await history.readBlob('workspace', removedOid), Buffer.from('unreferenced snapshot'))
+  clock = 29
+  await maintenance.runDue()
+  assert.deepEqual(git(['cat-file', 'blob', removedOid]), Buffer.from('unreferenced snapshot'))
+  clock = 30
+  await maintenance.runDue()
   assert.throws(() => git(['cat-file', '-e', removedOid]), /Command failed/u)
   assert.deepEqual(await history.readBlob('workspace', retainedOid), Buffer.from('retained snapshot'))
   assert.equal(git(['for-each-ref', '--format=%(refname)', 'refs/lens/staging/']).toString(), '')
@@ -341,4 +351,148 @@ test('workspace ID validation preserves case-sensitive names outside Windows', {
   assert.equal((await history.prepare('con', 'first', [])).sequence, 1)
   assert.equal((await history.read('Workspace', 'first'))?.workspaceId, 'Workspace')
   assert.equal((await history.read('workspace', 'first'))?.workspaceId, 'workspace')
+})
+
+test('history activity defers queued idle GC and a failed GC never undoes logical deletion', async t => {
+  let clock = 0
+  const maintenance = new IdleMaintenance({ now: () => clock, idleMs: 30 })
+  const { history, prepare, git } = await setup(t, maintenance)
+  const removed = await prepare('removed', null, Buffer.from('garbage'))
+  await history.markCommitted(removed)
+  const originalSpawn = childProcess.spawn
+  let attempts = 0
+  let failGc = true
+  const spawn = t.mock.method(childProcess, 'spawn', (...args: Parameters<typeof childProcess.spawn>) => {
+    if (args[1].includes('gc')) {
+      attempts++
+      if (failGc) throw new Error('injected GC failure')
+    }
+    return originalSpawn(...args)
+  })
+  syncBuiltinESMExports()
+  try {
+    assert.equal((await history.delete('workspace', ['removed'])).deleted, 1)
+    assert.equal(attempts, 0)
+    clock = 30
+    const collecting = maintenance.runDue()
+    const pendingWrite = prepare('new', null, Buffer.from('retained'))
+    await collecting
+    await pendingWrite
+    assert.equal(attempts, 0, 'a queued foreground write invalidates the idle pass')
+    clock = 60
+    await assert.rejects(maintenance.runDue(), AggregateError)
+    assert.equal(attempts, 1)
+    assert.equal(await history.read('workspace', 'removed'), null)
+    assert.equal((await history.read('workspace', 'new'))?.callId, 'new')
+    failGc = false
+    clock = 90
+    await maintenance.runDue()
+    assert.equal(attempts, 2)
+    assert.equal(git(['for-each-ref', '--format=%(refname)', 'refs/lens/calls/']).toString().trim(), 'refs/lens/calls/new')
+  } finally { spawn.mock.restore(); syncBuiltinESMExports() }
+})
+
+test('restart registers existing history for deferred GC and closing cancels a queued pass', async t => {
+  const { history, prepare, git } = await setup(t)
+  const removed = await prepare('removed', null, Buffer.from('garbage after restart'))
+  await history.markCommitted(removed)
+  await history.delete('workspace', ['removed'])
+  const oid = removed.files[0]?.afterOid
+  assert.ok(oid)
+  let clock = 0
+  const maintenance = new IdleMaintenance({ now: () => clock, idleMs: 30 })
+  t.after(() => maintenance.close())
+  await new FileHistory(history.stateRoot, maintenance).initialize()
+  clock = 29
+  await maintenance.runDue()
+  assert.deepEqual(git(['cat-file', 'blob', oid]), Buffer.from('garbage after restart'))
+  clock = 30
+  await maintenance.runDue()
+  assert.throws(() => git(['cat-file', '-e', oid]), /Command failed/u)
+
+  const closing = new IdleMaintenance({ now: () => clock, idleMs: 30 })
+  await new FileHistory(history.stateRoot, closing).initialize()
+  clock = 60
+  const originalSpawn = childProcess.spawn
+  let collected = false
+  const spawn = t.mock.method(childProcess, 'spawn', (...args: Parameters<typeof childProcess.spawn>) => {
+    if (args[1].includes('gc')) collected = true
+    return originalSpawn(...args)
+  })
+  syncBuiltinESMExports()
+  try {
+    const queued = closing.runDue()
+    await closing.close()
+    await queued
+    assert.equal(collected, false)
+  } finally { spawn.mock.restore(); syncBuiltinESMExports(); await closing.close() }
+})
+
+test('started history GC keeps the Workspace mutex and close waits for its process', async t => {
+  let clock = 0
+  const maintenance = new IdleMaintenance({ now: () => clock, idleMs: 30 })
+  const { history, prepare, root } = await setup(t, maintenance)
+  await prepare('first', null, Buffer.from('retained'))
+  const gate = join(root, 'release-gc')
+  const started = Promise.withResolvers<undefined>()
+  const originalSpawn = childProcess.spawn
+  let held = false
+  let wroteDuringGc = false
+  const spawn = t.mock.method(childProcess, 'spawn', (...args: Parameters<typeof childProcess.spawn>) => {
+    if (args[1].includes('gc')) {
+      held = true
+      started.resolve(undefined)
+      const script = `const fs=require('node:fs');const cp=require('node:child_process');const timer=setInterval(()=>{if(!fs.existsSync(${JSON.stringify(gate)}))return;clearInterval(timer);const r=cp.spawnSync('git',${JSON.stringify(args[1])},{windowsHide:true});if(r.stdout)process.stdout.write(r.stdout);if(r.stderr)process.stderr.write(r.stderr);process.exitCode=r.status??1},5);setTimeout(()=>{clearInterval(timer);process.exitCode=2},10000).unref()`
+      const child = originalSpawn(process.execPath, ['-e', script], args[2])
+      child.once('close', () => { held = false })
+      return child
+    }
+    if (held && args[1].includes('fast-import')) wroteDuringGc = true
+    return originalSpawn(...args)
+  })
+  syncBuiltinESMExports()
+  clock = 30
+  const collecting = maintenance.runDue()
+  let pendingWrite: Promise<unknown> | undefined
+  try {
+    await started.promise
+    let wrote = false
+    pendingWrite = prepare('after-gc', null, Buffer.from('new data')).then(() => { wrote = true })
+    let closed = false
+    const closing = maintenance.close().then(() => { closed = true })
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(wrote, false)
+    assert.equal(closed, false)
+    await writeFile(gate, '')
+    await Promise.all([collecting, pendingWrite, closing])
+    assert.equal(wroteDuringGc, false)
+    assert.equal((await history.read('workspace', 'after-gc'))?.sequence, 2)
+  } finally {
+    await writeFile(gate, '')
+    await Promise.allSettled([collecting, ...(pendingWrite === undefined ? [] : [pendingWrite])])
+    spawn.mock.restore(); syncBuiltinESMExports()
+  }
+})
+
+test('idle GC never recreates a history repository removed after its existence check', async t => {
+  let clock = 0
+  const maintenance = new IdleMaintenance({ now: () => clock, idleMs: 30 })
+  const { prepare, gitDir } = await setup(t, maintenance)
+  await prepare('first', null, Buffer.from('stored'))
+  const originalAccess = fs.access
+  let removed = false
+  const access = t.mock.method(fs, 'access', async (...args: Parameters<typeof fs.access>) => {
+    await originalAccess(...args)
+    if (!removed && args[0] === gitDir) {
+      removed = true
+      await rm(gitDir, { recursive: true })
+    }
+  })
+  syncBuiltinESMExports()
+  try {
+    clock = 30
+    await assert.rejects(maintenance.runDue(), AggregateError)
+    assert.equal(removed, true)
+    await assert.rejects(originalAccess(gitDir), { code: 'ENOENT' })
+  } finally { access.mock.restore(); syncBuiltinESMExports() }
 })
