@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 import { createHash, randomUUID } from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { DirectoryPolicy, DirectoryPolicyError } from './directory-policy.js'
+import { DirectoryPolicy, DirectoryPolicyError, directoryOperationPermissions } from './directory-policy.js'
 import { spawn } from 'node:child_process'
-import { readFile, rename, writeFile, mkdir, realpath } from 'node:fs/promises'
+import { readFile, rename, writeFile, mkdir, realpath, chmod } from 'node:fs/promises'
 import { basename, dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { watch, type FSWatcher } from 'node:fs'
@@ -232,6 +232,20 @@ const allowedParent = resolve(process.env.EXECUTOR_ALLOWED_PARENT_DIR ?? process
 const businessMode = process.env.EXECUTOR_BUSINESS_MODE === 'true'
 const policyPath = process.env.EXECUTOR_DIRECTORY_POLICY_PATH
 const directoryPolicy = policyPath === undefined ? undefined : await DirectoryPolicy.load(policyPath, allowedParent)
+const localFolderConsent = process.env.EXECUTOR_LOCAL_FOLDER_CONSENT === 'true'
+if (localFolderConsent && (!['127.0.0.1', '::1', 'localhost'].includes(host) || businessMode || directoryPolicy || process.env.EXECUTOR_AUTO_VERIFY === 'true')) {
+  throw new Error('Local folder consent requires a loopback-only, verified desktop Executor without business mode or directory policy.')
+}
+const localGrantsPath = resolve(process.env.EXECUTOR_STATE_DIR ?? 'executor-state', 'local-folder-grants.json')
+let localGrants: Record<string, string[]> = {}
+if (localFolderConsent) {
+  try {
+    const value: unknown = JSON.parse(await readFile(localGrantsPath, 'utf8'))
+    if (!value || typeof value !== 'object' || Array.isArray(value) || Object.entries(value).some(([id, roots]) => !id.startsWith('sha256:') || !Array.isArray(roots) || roots.some(root => typeof root !== 'string'))) throw new Error('Invalid local folder grants.')
+    localGrants = value as Record<string, string[]>
+  } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+}
+let grantQueue = Promise.resolve()
 if (process.env.EXECUTOR_BUSINESS_MODE !== undefined && !['true', 'false'].includes(process.env.EXECUTOR_BUSINESS_MODE)) {
   throw new Error('EXECUTOR_BUSINESS_MODE must be true or false.')
 }
@@ -413,9 +427,25 @@ server.addService(loaded.lens.executor.v1.Executor.service, {
     await openFileManager(opened, signal)
     return { opened_path: opened, platform: process.platform }
   }),
-  chooseWorkspaceFolder: unary(async (_request, signal) => {
-    const chosen = await chooseFolder(signal)
+  chooseWorkspaceFolder: unary(async (_request, signal, clientId) => {
+    const chosen = await chooseFolder(signal, localFolderConsent)
     if (chosen === null) return { cancelled: true, chosen_path: '', platform: process.platform }
+    if (localFolderConsent) {
+      if (!clientId) throw serviceError('A verified Core identity is required.', grpc.status.PERMISSION_DENIED)
+      const root = await realpath(chosen)
+      const save = grantQueue.then(async () => {
+        signal.throwIfAborted()
+        const next = { ...localGrants, [clientId]: [...new Set([...(localGrants[clientId] ?? []), root])] }
+        await mkdir(dirname(localGrantsPath), { recursive: true })
+        await audit.append({ event_type: 'local_folder_consent_granted', client_id: clientId, path: root, permissions: ['list', 'read', 'search', 'write'], source: 'native_desktop_confirmation' })
+        await writeAtomic(localGrantsPath, Buffer.from(JSON.stringify(next, null, 2)))
+        await chmod(localGrantsPath, 0o600)
+        localGrants = next
+      })
+      grantQueue = save.catch(() => undefined)
+      await save
+      return { cancelled: false, chosen_path: root, platform: process.platform }
+    }
     const result = await files.validateRoots([chosen])
     return { cancelled: false, chosen_path: result.paths[0] ?? '', platform: process.platform }
   })
@@ -520,9 +550,16 @@ function unary(handler: (request: ObjectValue, signal: AbortSignal, clientId?: s
         if (audited && !await record({ event_type: 'rpc_admitted', access_check_passed: true, client_verification_bypassed: access.autoVerify })) return
         const directories = await directoryPolicy?.authorize(claimed?.clientId, call.metadata.get('x-lens-core-credential')[0])
         if (directoryPolicy && audited && !await record({ event_type: 'directory_policy_authenticated', authenticated_client_id: claimed?.clientId })) return
-        if (businessMode || directoryPolicy) enforceBusinessPolicy(call.getPath().split('/').at(-1) ?? '', call.request)
-        let response = await fileContext.run(directories === undefined ? defaultFiles : new WorkspaceFiles(allowedParent, directories),
-          () => handler(call.request, controller.signal, claimed?.clientId))
+        const method = call.getPath().split('/').at(-1) ?? ''
+        if (localFolderConsent && call.request.full_access === true) throw serviceError('Local folder consent does not permit full-access bypass.', grpc.status.PERMISSION_DENIED)
+        if (businessMode) enforceBusinessPolicy(method, call.request)
+        const permissions = directories === undefined ? [] : directoryOperationPermissions(method, call.request)
+        const scopedFiles = directories !== undefined ? new WorkspaceFiles(allowedParent, directories, permissions) : localFolderConsent ? new WorkspaceFiles(allowedParent, undefined, [], localGrants[claimed?.clientId ?? ''] ?? []) : defaultFiles
+        let response = await fileContext.run(scopedFiles, async () => {
+          // Check before history idempotency replay too: revocation must not expose old write receipts.
+          if (directories !== undefined && permissions.includes('write')) await files.canonical(strings(call.request.workspace_paths), string(call.request.path), false)
+          return handler(call.request, controller.signal, claimed?.clientId)
+        })
         let receipt
         if (call.getPath().endsWith('/ReadFile')) {
           const bytes = Buffer.from(text(response.content), 'utf8')
@@ -687,21 +724,30 @@ async function openFileManager(path: string, signal: AbortSignal): Promise<void>
   })
 }
 
-async function chooseFolder(signal: AbortSignal): Promise<string | null> {
-  const [command, args] = folderCommand()
+async function chooseFolder(signal: AbortSignal, consent = false): Promise<string | null> {
+  const [command, args] = folderCommand(consent)
   const result = await runProcess(command, args, allowedParent, 600000, 65536, signal)
-  if (result.exitCode !== 0 || result.signal !== null) return null
+  if (result.cancelled) throw serviceError('Folder selection was cancelled before completion.', grpc.status.CANCELLED)
+  if (result.timedOut) throw serviceError('Folder selection timed out. Please try again.', grpc.status.DEADLINE_EXCEEDED)
+  if (result.startError !== null) throw serviceError('Could not start the native folder picker. Check that the desktop dialog utility is installed.', grpc.status.INTERNAL)
+  if (result.exitCode !== 0 || result.signal !== null) {
+    if (process.platform === 'darwin' && result.stderr.includes('(-128)')) return null
+    if (process.platform === 'linux' && result.exitCode === 1) return null
+    throw serviceError('The native folder picker failed. Make sure Executor is running in an interactive desktop session.', grpc.status.INTERNAL)
+  }
   const value = result.stdout.trim()
   return value === '' || value === 'CANCELLED' ? null : value
 }
 
-function folderCommand(): readonly [string, readonly string[]] {
+function folderCommand(consent: boolean): readonly [string, readonly string[]] {
   if (process.platform === 'win32') {
     const initial = allowedParent.replaceAll("'", "''")
-    const script = `Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.FolderBrowserDialog; $d.SelectedPath='${initial}'; if($d.ShowDialog() -eq 'OK'){[Console]::Write($d.SelectedPath)}else{[Console]::Write('CANCELLED')}`
-    return ['pwsh', ['-NoProfile', '-NonInteractive', '-Command', script]]
+    const script = `$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); Add-Type -AssemblyName System.Windows.Forms; $owner=New-Object System.Windows.Forms.Form; $owner.TopMost=$true; $owner.ShowInTaskbar=$false; $owner.FormBorderStyle='None'; $owner.Width=1; $owner.Height=1; $owner.StartPosition='CenterScreen'; $d=New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description='Choose a Lens Workspace folder'; $d.SelectedPath='${initial}'; try { $owner.Show(); $owner.Activate(); if($d.ShowDialog($owner) -eq 'OK'){[Console]::Write($d.SelectedPath)}else{[Console]::Write('CANCELLED')} } finally { $d.Dispose(); $owner.Dispose() }`
+    const confirmation = `$answer=[System.Windows.Forms.MessageBox]::Show($owner,('Allow Lens to list, read, search, create and edit files in this folder and its subfolders?'+[Environment]::NewLine+[Environment]::NewLine+$d.SelectedPath+[Environment]::NewLine+[Environment]::NewLine+'Only approve folders you trust Lens to access. This does not grant administrator privileges.'),'Allow Lens folder access?',[System.Windows.Forms.MessageBoxButtons]::YesNo,[System.Windows.Forms.MessageBoxIcon]::Warning,[System.Windows.Forms.MessageBoxDefaultButton]::Button2); if($answer -eq 'Yes'){[Console]::Write($d.SelectedPath)}else{[Console]::Write('CANCELLED')}`
+    return ['powershell.exe', ['-NoProfile', '-STA', '-NonInteractive', '-Command', consent ? script.replace('[Console]::Write($d.SelectedPath)', confirmation) : script]]
   }
-  if (process.platform === 'darwin') return ['osascript', ['-e', 'POSIX path of (choose folder)']]
+  if (process.platform === 'darwin') return ['osascript', ['-e', consent ? 'set chosenFolder to POSIX path of (choose folder)\ndisplay dialog "Allow Lens to list, read, search, create and edit files in this folder and its subfolders?" & return & return & chosenFolder buttons {"Cancel", "Allow"} default button "Cancel" cancel button "Cancel" with icon caution\nreturn chosenFolder' : 'POSIX path of (choose folder)']]
+  if (consent) throw serviceError('Local folder consent currently requires Windows or macOS.', grpc.status.UNIMPLEMENTED)
   return ['zenity', ['--file-selection', '--directory', `--filename=${allowedParent}/`]]
 }
 

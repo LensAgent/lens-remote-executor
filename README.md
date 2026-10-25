@@ -64,11 +64,11 @@ EXECUTOR_ALLOWED_PARENT_DIR=/srv/workspaces node dist/main.js
 
 ## Access
 
-### Per-Core directory permissions (opt-in, read-only)
+### Per-Core directory permissions (opt-in)
 
 For one Core per client, set `EXECUTOR_DIRECTORY_POLICY_PATH` to an administrator-owned JSON file following
 [`config/directory-policy.example.json`](./config/directory-policy.example.json). This is separate from the browser Pair credential.
-Each `clients` entry binds an approved Core `client_id` from the Executor pair file to a `credential_sha256` and absolute `directories`.
+Each `clients` entry binds an approved Core `client_id` from the Executor pair file to a `credential_sha256` and `directories` entries containing an absolute `path` and explicit `permissions`.
 Generate an independent service credential for each Core with Node:
 
 ```sh
@@ -84,8 +84,20 @@ The Executor reloads policy on every RPC; removed grants, replaced token hashes 
 An in-flight operation keeps its admitted policy snapshot. Setting/unsetting the policy environment variable requires restarting Executor.
 Empty directory lists grant no file access. Workspace roots must be wholly inside a grant; selecting the shared parent does not confer access.
 The parent folder browser returns only the client's grant paths, not other clients' folders.
-Read, image, search and browse operations use canonical Workspace path checks. `full_access`, creation, writes, history access/revert,
-arbitrary commands and OS file dialogs are disabled in this mode. Audit queries retain caller scope.
+Read, image, search and browse operations use canonical Workspace path checks. Permissions inherit into descendants; matching grants combine by union, not most-specific override. Missing permissions deny access:
+
+| Permission | Operations |
+| --- | --- |
+| `list` | Browse directories and read directory listings |
+| `read` | Read text files and images |
+| `search` + `list` | Glob filename search |
+| `search` + `read` | Grep content search |
+| `write` | Create, edit, rewrite and patch files; no deletion or command execution |
+
+Writes may internally read existing bytes for edits/history but do not authorize reading those bytes back. Search requires its permissions at the starting path and each visited file; select a narrower search root if only a child is authorized.
+Legacy string directory entries retain `list`, `read`, `search` only. Empty permissions grant nothing.
+`full_access`, Workspace directory creation, history access/revert, arbitrary commands and OS file dialogs remain disabled. No `delete` permission is accepted because there is no standalone delete-file RPC.
+`EXECUTOR_BUSINESS_MODE=true` still overrides write grants and enforces read-only operations. Audit queries retain caller scope.
 Local first-contact autoapproval and `EXECUTOR_AUTO_VERIFY=true` are not allowed in directory-policy mode.
 Audit/evidence/history/pairing/policy directories must be outside `EXECUTOR_ALLOWED_PARENT_DIR`.
 Do not put Core identity or credential files inside shared directories. Non-loopback deployment requires Executor TLS and trusted TLS configuration on Core.

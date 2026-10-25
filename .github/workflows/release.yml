@@ -2,6 +2,11 @@ name: Release package
 
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish package to npm
+        type: boolean
+        default: false
 
 
 permissions:
