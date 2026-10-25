@@ -1,3 +1,4 @@
+import { RequestError, requestPathFailure } from './request-error.js'
 import { randomUUID } from 'node:crypto'
 import { chmod, link, lstat, mkdir, open, readdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
@@ -50,13 +51,13 @@ export class WorkspaceFiles {
           created = true
         }
       }
-      const root = await realpath(candidate)
+      const root = await realpath(candidate).catch(requestPathFailure)
       if (!inside(parent, root) && !this.consentedRoots.some(allowed => inside(allowed, root))) throw new ResourceBoundaryError('Workspace path is outside the allowed parent.')
       if (this.allowedDirectories && !this.allowedDirectories.some(directory => directory.permissions.length > 0 && containsDirectory(directory.path, root))) throw new DirectoryPolicyError('Workspace is outside this Core client’s authorized directories.')
-      if (!(await stat(root)).isDirectory()) throw new Error('Workspace path is invalid.')
+      if (!(await stat(root).catch(requestPathFailure)).isDirectory()) throw new RequestError('Workspace path is invalid.')
       roots.push(root)
     }
-    if (roots.length === 0) throw new Error('At least one Workspace path is required.')
+    if (roots.length === 0) throw new RequestError('At least one Workspace path is required.')
     return { paths: roots, created }
   }
 
@@ -66,10 +67,10 @@ export class WorkspaceFiles {
     const startLine = options.startLine ?? 1
     const maxLines = options.maxLines ?? Number.MAX_SAFE_INTEGER
     let position = options.offset ?? 0
-    if (!Number.isSafeInteger(maxBytes) || maxBytes < 4 || maxBytes > 10485760) throw new Error('max_bytes must be between 4 and 10485760.')
-    if (!Number.isSafeInteger(startLine) || startLine < 1 || !Number.isSafeInteger(maxLines) || maxLines < 1) throw new Error('Line numbers and limits must be positive integers.')
-    if (!Number.isSafeInteger(position) || position < 0) throw new Error('offset must be a non-negative safe integer.')
-    if (position !== 0 && startLine !== 1) throw new Error('Use start_line or offset, not both.')
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 4 || maxBytes > 10485760) throw new RequestError('max_bytes must be between 4 and 10485760.')
+    if (!Number.isSafeInteger(startLine) || startLine < 1 || !Number.isSafeInteger(maxLines) || maxLines < 1) throw new RequestError('Line numbers and limits must be positive integers.')
+    if (!Number.isSafeInteger(position) || position < 0) throw new RequestError('offset must be a non-negative safe integer.')
+    if (position !== 0 && startLine !== 1) throw new RequestError('Use start_line or offset, not both.')
     options.signal?.throwIfAborted()
     const target = await this.existing(paths, path, fullAccess, false)
     const directory = (await stat(target)).isDirectory()
@@ -78,8 +79,8 @@ export class WorkspaceFiles {
     const handle = await open(target, 'r')
     try {
       const info = await handle.stat()
-      if (!info.isFile()) throw new Error('Read path must be a regular file.')
-      if (position > info.size) throw new Error('offset is beyond the end of the file.')
+      if (!info.isFile()) throw new RequestError('Read path must be a regular file.')
+      if (position > info.size) throw new RequestError('offset is beyond the end of the file.')
       if (startLine > 1) {
         const scan = Buffer.alloc(65536)
         let line = 1
@@ -110,7 +111,7 @@ export class WorkspaceFiles {
         if (buffer[index] === 10 && ++lines === maxLines) { end = index + 1; break }
       }
       while (end < length && end > 0 && ((buffer[end] ?? 0) & 0xc0) === 0x80) end -= 1
-      if (options.textOnly && length > 0 && end === 0) throw new Error('File is not valid UTF-8, or offset splits a UTF-8 character.')
+      if (options.textOnly && length > 0 && end === 0) throw new RequestError('File is not valid UTF-8, or offset splits a UTF-8 character.')
       const bytes = buffer.subarray(0, end)
       const content = options.textOnly ? utf8Text(bytes) : bytes.toString('utf8')
       const eof = end === length
@@ -125,8 +126,8 @@ export class WorkspaceFiles {
     try {
       const maximum = 5 * 1024 * 1024
       const info = await handle.stat()
-      if (!info.isFile()) throw new Error('Image path must be a regular file.')
-      if (info.size > maximum) throw new Error('Image exceeds the 5 MiB limit.')
+      if (!info.isFile()) throw new RequestError('Image path must be a regular file.')
+      if (info.size > maximum) throw new RequestError('Image exceeds the 5 MiB limit.')
       const buffer = Buffer.alloc(maximum + 1)
       let offset = 0
       while (offset < buffer.length) {
@@ -134,13 +135,13 @@ export class WorkspaceFiles {
         if (bytesRead === 0) break
         offset += bytesRead
       }
-      if (offset > maximum) throw new Error('Image exceeds the 5 MiB limit.')
+      if (offset > maximum) throw new RequestError('Image exceeds the 5 MiB limit.')
       const bytes = buffer.subarray(0, offset)
       const mediaType = bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) ? 'image/png'
         : bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff ? 'image/jpeg'
         : ['GIF87a', 'GIF89a'].includes(bytes.toString('ascii', 0, 6)) ? 'image/gif'
         : bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP' ? 'image/webp' : null
-      if (mediaType === null) throw new Error('Unsupported image format. Expected PNG, JPEG, GIF or WebP.')
+      if (mediaType === null) throw new RequestError('Unsupported image format. Expected PNG, JPEG, GIF or WebP.')
       return { data: bytes.toString('base64'), media_type: mediaType }
     } finally {
       await handle.close()
@@ -186,7 +187,7 @@ export class WorkspaceFiles {
     try {
       return await this.existing(paths, path, fullAccess)
     } catch (error) {
-      if (!missing(error)) throw error
+      if (!(error instanceof RequestError && error.kind === 'not_found')) throw error
       // Missing, or a broken link: fall back to the unresolved target, which re-checks containment.
       return await this.target(paths, path, fullAccess)
     }
@@ -202,7 +203,7 @@ export class WorkspaceFiles {
 
   async browse(paths: readonly string[], path: string, fullAccess: boolean): Promise<{ readonly path: string; readonly entries: readonly FileEntry[] }> {
     const target = await this.existing(paths, path || '.', fullAccess)
-    if (!(await stat(target)).isDirectory()) throw new Error('Browse path is not a directory.')
+    if (!(await stat(target)).isDirectory()) throw new RequestError('Browse path is not a directory.')
     return { path: target, entries: await entries(target) }
   }
 
@@ -211,10 +212,10 @@ export class WorkspaceFiles {
     if (this.allowedDirectories && resolve(parent, path || '.') === parent) {
       return { parent, path: '', entries: this.allowedDirectories.filter(directory => directory.permissions.includes('list')).map(directory => ({ name: relative(parent, directory.path).replaceAll(sep, '/') || '.', isDirectory: true })) }
     }
-    const target = await realpath(resolve(parent, path || '.'))
+    const target = await realpath(resolve(parent, path || '.')).catch(requestPathFailure)
     this.checkPermissions(target)
     if (!inside(parent, target)) throw new ResourceBoundaryError('Browse path is outside the allowed parent.')
-    if (!(await stat(target)).isDirectory()) throw new Error('Browse path is not a directory.')
+    if (!(await stat(target)).isDirectory()) throw new RequestError('Browse path is not a directory.')
     return { parent, path: relative(parent, target).replaceAll(sep, '/'), entries: await entries(target) }
   }
 
@@ -238,7 +239,7 @@ export class WorkspaceFiles {
 
   async existing(paths: readonly string[], path: string, fullAccess = false, checkPermissions = true): Promise<string> {
     const roots = fullAccess ? await rootsForFullAccess(paths) : (await this.validateRoots(paths)).paths
-    const candidate = await realpath(resolvePath(roots, path))
+    const candidate = await realpath(resolvePath(roots, path)).catch(requestPathFailure)
     if (!fullAccess && !roots.some((root) => inside(root, candidate))) throw new ResourceBoundaryError('Path escapes the Workspace.')
     if (checkPermissions) this.checkPermissions(candidate)
     return candidate
@@ -278,9 +279,9 @@ export async function writeAtomic(path: string, bytes: Buffer, createOnly = fals
 }
 
 function utf8Text(bytes: Buffer): string {
-  if (bytes.includes(0)) throw new Error('File contains binary data; use a binary-aware tool instead.')
+  if (bytes.includes(0)) throw new RequestError('File contains binary data; use a binary-aware tool instead.')
   try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes) }
-  catch { throw new Error('File is not valid UTF-8, or offset splits a UTF-8 character.') }
+  catch { throw new RequestError('File is not valid UTF-8, or offset splits a UTF-8 character.') }
 }
 
 async function entries(path: string): Promise<readonly FileEntry[]> {
@@ -306,13 +307,13 @@ async function* walk(root: string, path: string, includeHidden: boolean): AsyncG
 
 function resolvePath(roots: readonly string[], path: string): string {
   const primary = roots[0]
-  if (primary === undefined) throw new Error('Workspace root is missing.')
+  if (primary === undefined) throw new RequestError('Workspace root is missing.')
   return isAbsolute(path) ? resolve(path) : resolve(primary, path)
 }
 
 async function rootsForFullAccess(paths: readonly string[]): Promise<readonly string[]> {
-  if (paths.length === 0) throw new Error('At least one Workspace path is required.')
-  return Promise.all(paths.map((path) => realpath(resolve(path))))
+  if (paths.length === 0) throw new RequestError('At least one Workspace path is required.')
+  return Promise.all(paths.map((path) => realpath(resolve(path)).catch(requestPathFailure)))
 }
 
 async function nearestExisting(path: string): Promise<string> {
@@ -371,7 +372,7 @@ async function readDirectory(path: string, offset: number, startLine: number, ma
   const names = (await readdir(path, { withFileTypes: true })).map(entry => entry.name + (entry.isDirectory() ? '/' : '')).sort()
   const bytes = Buffer.from(names.map(name => `${name}\n`).join(''))
   signal?.throwIfAborted()
-  if (offset > bytes.length) throw new Error('offset is beyond the end of the directory listing.')
+  if (offset > bytes.length) throw new RequestError('offset is beyond the end of the directory listing.')
   if (startLine > 1) {
     let line = 1
     while (offset < bytes.length && line < startLine) { if (bytes[offset] === 10) line += 1; offset += 1 }

@@ -17,12 +17,14 @@ import { WorkspaceFiles, ResourceBoundaryError, writeAtomic, type PlannedChange 
 import { EvidenceStore } from './evidence.js'
 import { IdleMaintenance } from './idle-maintenance.js'
 import { BusinessPolicyError, enforceBusinessPolicy, pathsOverlap } from './business-policy.js'
-import { FileOperationError, fileError, type FileEdit } from './file-edits.js'
+import { fileError, type FileEdit } from './file-edits.js'
 // A detached Executor outlives the program that started it and must not depend on that program's
 // stdio pipes. Once the read end of an inherited stdout pipe closes, the next write raises EPIPE
 // asynchronously as a stream `error` event -- try/catch around the write never sees it, and the
 // default handling would end a healthy process. stdout is a startup courtesy, not a dependency.
 process.stdout.on('error', () => undefined)
+import { asServiceError, serviceError } from './rpc-errors.js'
+import { RequestError } from './request-error.js'
 import { FileHistory, type ReplyValue } from './history.js'
 import { runProcess, processEnvironment } from './execution/process.js'
 
@@ -491,7 +493,7 @@ function control(handler: (call: UnaryCall) => ObjectValue): (call: UnaryCall, c
     try {
       callback(null, handler(call))
     } catch (error) {
-      callback(asServiceError(error, grpc.status.PERMISSION_DENIED), null)
+      callback(asServiceError(error), null)
     }
   }
 }
@@ -541,7 +543,7 @@ function unary(handler: (request: ObjectValue, signal: AbortSignal, clientId?: s
         await access.authorize(call.metadata, call.getPeer())
       } catch (error) {
         if (audited && !await record({ event_type: 'rpc_rejected', reason_code: 'CLIENT_NOT_VERIFIED', paired_client: false })) return
-        callback(asServiceError(error, grpc.status.UNAUTHENTICATED), null)
+        callback(asServiceError(error), null)
         return
       }
       const controller = new AbortController()
@@ -580,7 +582,7 @@ function unary(handler: (request: ObjectValue, signal: AbortSignal, clientId?: s
         callback(null, response)
       } catch (error) {
         const denied = error instanceof ResourceBoundaryError || error instanceof BusinessPolicyError || error instanceof DirectoryPolicyError
-        const failure = asServiceError(error, denied ? grpc.status.PERMISSION_DENIED : grpc.status.INVALID_ARGUMENT)
+        const failure = asServiceError(error, controller.signal.aborted)
         if (audited && !await record({ event_type: denied ? 'resource_denied' : 'rpc_failed', ...(denied ? { reason_code: error.reasonCode } : {}), grpc_code: failure.code, access_check_passed: true, cancelled: controller.signal.aborted })) return
         callback(failure, null)
       }
@@ -783,8 +785,9 @@ function wildcard(pattern: string): RegExp {
 }
 
 function searchExpression(pattern: string, literal: boolean, insensitive: boolean): RegExp {
-  if (Buffer.byteLength(pattern) > 4096) throw new Error('The grep pattern is too large.')
-  return new RegExp(literal ? pattern.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&') : pattern, insensitive ? 'iu' : 'u')
+  if (Buffer.byteLength(pattern) > 4096) throw new RequestError('The grep pattern is too large.')
+  try { return new RegExp(literal ? pattern.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&') : pattern, insensitive ? 'iu' : 'u') }
+  catch { throw new RequestError('The grep pattern is not a valid regular expression.') }
 }
 
 function metadataText(metadata: grpc.Metadata, name: string): string {
@@ -804,12 +807,12 @@ function base64(value: string): string {
 }
 
 function string(value: unknown): string {
-  if (typeof value !== 'string' || value.length === 0) throw new Error('A required string is missing.')
+  if (typeof value !== 'string' || value.length === 0) throw new RequestError('A required string is missing.')
   return value
 }
 
 function text(value: unknown): string {
-  if (typeof value !== 'string') throw new Error('A required text value is missing.')
+  if (typeof value !== 'string') throw new RequestError('A required text value is missing.')
   return value
 }
 
@@ -818,13 +821,13 @@ function optionalString(value: unknown): string | undefined {
 }
 
 function strings(value: unknown): readonly string[] {
-  if (!Array.isArray(value) || value.some((entry) => typeof entry !== 'string')) throw new Error('A string array is invalid.')
+  if (!Array.isArray(value) || value.some((entry) => typeof entry !== 'string')) throw new RequestError('A string array is invalid.')
   return value as readonly string[]
 }
 
 function stringRecord(value: unknown): Readonly<Record<string, string>> {
   if (value === undefined) return {}
-  if (typeof value !== 'object' || value === null || Array.isArray(value) || Object.values(value).some((entry) => typeof entry !== 'string')) throw new Error('An environment map is invalid.')
+  if (typeof value !== 'object' || value === null || Array.isArray(value) || Object.values(value).some((entry) => typeof entry !== 'string')) throw new RequestError('An environment map is invalid.')
   return value as Readonly<Record<string, string>>
 }
 
@@ -835,22 +838,11 @@ function positive(value: unknown, fallback: number): number {
 function range(value: unknown, fallback: number, minimum: number, maximum: number): number {
   // Protobuf scalar fields omitted by a caller arrive as zero.
   if (value === undefined || value === 0) return fallback
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < minimum || value > maximum) throw new Error(`Expected an integer between ${minimum} and ${maximum}.`)
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < minimum || value > maximum) throw new RequestError(`Expected an integer between ${minimum} and ${maximum}.`)
   return value
 }
 
 function loopback(value: string): boolean {
   const hostValue = value.toLowerCase().replace(/^\[|\]$/gu, '')
   return hostValue === 'localhost' || hostValue === '127.0.0.1' || hostValue === '::1'
-}
-
-function serviceError(message: string, code: grpc.status): grpc.ServiceError {
-  return Object.assign(new Error(message), { code, details: message, metadata: new grpc.Metadata() })
-}
-
-function asServiceError(error: unknown, fallback: grpc.status): grpc.ServiceError {
-  if (error instanceof FileOperationError) return serviceError(JSON.stringify(error.details), fallback)
-  return typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'number'
-    ? error as grpc.ServiceError
-    : serviceError(error instanceof Error ? error.message : String(error), fallback)
 }

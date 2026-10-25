@@ -1,3 +1,4 @@
+import { RequestError } from './request-error.js'
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { unlinkSync } from 'node:fs'
@@ -250,12 +251,12 @@ export class FileHistory {
     if (stored.requestDigest === '' || stored.reply === null) return null
     // A Call's arguments are immutable in Core, so the same id with a different digest is a bug or a
     // forged request, never a legitimate retry.
-    if (stored.requestDigest !== digest) throw new Error(`Call ${callId} was already recorded with different arguments.`)
+    if (stored.requestDigest !== digest) throw new RequestError(`Call ${callId} was already recorded with different arguments.`, 'conflict')
     const resolved = await this.resolvePending(stored)
     if (resolved.status === 'COMMITTED') return resolved.reply
     // The write never landed, so the retry should really happen.
     if (resolved.status === 'ABORTED') return null
-    throw new Error(`Call ${callId} has an unresolved history record; refusing to guess whether it was applied.`)
+    throw new RequestError(`Call ${callId} has an unresolved history record; refusing to guess whether it was applied.`, 'failed_precondition')
   }
 
   markCommitted(record: ChangeRecord): Promise<void> {
@@ -275,7 +276,7 @@ export class FileHistory {
   }
 
   async #prepare(workspaceId: string, callId: string, changes: readonly PendingChange[], request: { readonly digest: string; readonly reply: ReplyValue } | null): Promise<ChangeRecord> {
-    if (!valid(callId)) throw new Error('Call id is invalid.')
+    if (!valid(callId)) throw new RequestError('Call id is invalid.')
     const repository = await this.#repository(workspaceId)
     const sequence = await this.#nextSequence(workspaceId, repository)
     const files = changes.map((change, ordinal) => ({
@@ -307,7 +308,7 @@ export class FileHistory {
   }
 
   async read(workspaceId: string, callId: string): Promise<ChangeRecord | null> {
-    if (!valid(callId)) throw new Error('Call id is invalid.')
+    if (!valid(callId)) throw new RequestError('Call id is invalid.')
     if (!await exists(this.#gitDir(workspaceId))) return null
     const repository = await this.#repository(workspaceId)
     const commit = await this.#refValue(repository, reference(callId))
@@ -318,7 +319,7 @@ export class FileHistory {
   }
 
   async readBlob(workspaceId: string, oid: string): Promise<Buffer | null> {
-    if (!/^[0-9a-f]{40,64}$/u.test(oid)) throw new Error('Object id is invalid.')
+    if (!/^[0-9a-f]{40,64}$/u.test(oid)) throw new RequestError('Object id is invalid.')
     if (!await exists(this.#gitDir(workspaceId))) return null
     return this.#repository(workspaceId).then((repository) => this.#object(repository, oid))
   }
@@ -541,7 +542,7 @@ export class FileHistory {
 
   async #delete(workspaceId: string, callIds: readonly string[]): Promise<{ readonly deleted: number; readonly missing: number }> {
     for (const callId of callIds) {
-      if (!valid(callId)) throw new Error('Call id is invalid.')
+      if (!valid(callId)) throw new RequestError('Call id is invalid.')
     }
     const gitDir = this.#gitDir(workspaceId)
     // Do not create a repository just to delete from it: a Workspace with no recorded history has
@@ -651,7 +652,7 @@ export class FileHistory {
   }
 
   #gitDir(workspaceId: string): string {
-    if (!valid(workspaceId)) throw new Error('Workspace id is invalid.')
+    if (!valid(workspaceId)) throw new RequestError('Workspace id is invalid.')
     return resolve(this.stateRoot, 'workspaces', workspaceId, 'history.git')
   }
 
