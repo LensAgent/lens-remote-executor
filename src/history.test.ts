@@ -9,6 +9,7 @@ import { syncBuiltinESMExports } from 'node:module'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { FileHistory } from './history.ts'
+import { RequestError } from './request-error.ts'
 import { encodeBytes, encodeJson } from './storage-codec.ts'
 
 async function setup(t: TestContext) {
@@ -316,4 +317,28 @@ test('history sequence read errors are propagated without replacing the counter'
   finally { read.mock.restore(); syncBuiltinESMExports() }
   assert.equal(await readFile(counter, 'utf8'), '1\n')
   assert.equal(await history.read('workspace', 'second'), null)
+})
+
+test('Windows workspace aliases and device names are refused before paths, locks or actions are used', { skip: process.platform !== 'win32' }, async t => {
+  const { history, prepare } = await setup(t)
+  await prepare('first', null, Buffer.from('content'))
+  let invoked = false
+  for (const workspaceId of ['Workspace', 'WORKSPACE', 'workspace.', 'con', 'nul', 'prn.txt', 'aux.data', 'com1', 'com9.log', 'lpt1', 'lpt9.txt']) {
+    const invalid = (error: unknown) => error instanceof RequestError && error.kind === 'invalid_argument'
+    await assert.rejects(history.prepare(workspaceId, 'call', []), invalid)
+    await assert.rejects(history.read(workspaceId, 'first'), invalid)
+    await assert.rejects(history.delete(workspaceId, ['first']), invalid)
+    await assert.rejects(history.once(workspaceId, 'call', 'digest', () => { invoked = true; return Promise.resolve() }), invalid)
+  }
+  assert.equal(invoked, false)
+  assert.equal((await history.read('workspace', 'first'))?.sequence, 1)
+})
+
+test('workspace ID validation preserves case-sensitive names outside Windows', { skip: process.platform !== 'linux' }, async t => {
+  const { history } = await setup(t)
+  assert.equal((await history.prepare('Workspace', 'first', [])).sequence, 1)
+  assert.equal((await history.prepare('workspace', 'first', [])).sequence, 1)
+  assert.equal((await history.prepare('con', 'first', [])).sequence, 1)
+  assert.equal((await history.read('Workspace', 'first'))?.workspaceId, 'Workspace')
+  assert.equal((await history.read('workspace', 'first'))?.workspaceId, 'workspace')
 })

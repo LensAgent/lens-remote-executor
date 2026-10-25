@@ -119,6 +119,15 @@ function valid(value: string): boolean {
   return /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/u.test(value) && !value.includes('..')
 }
 
+function validWorkspace(value: string): boolean {
+  if (!valid(value)) return false
+  // Core generates lowercase workspace UUIDs. Require one spelling on Windows
+  // rather than folding lock/cache keys across potentially case-sensitive folders.
+  // Existing directories are never renamed or silently redirected.
+  return process.platform !== 'win32' || (value === value.toLowerCase() && !value.endsWith('.')
+    && !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/u.test(value))
+}
+
 export class FileHistory {
   readonly #repositories = new Map<string, Promise<Repository>>()
   readonly #locks = new Map<string, Promise<void>>()
@@ -197,6 +206,7 @@ export class FileHistory {
   // arguments must not be collapsed into each other's answer. They stay separate and hit the digest
   // mismatch check instead.
   once<T>(workspaceId: string, callId: string, digest: string, action: () => Promise<T>): Promise<T> {
+    if (!validWorkspace(workspaceId)) return Promise.reject(new RequestError('Workspace id is invalid.'))
     const key = `${workspaceId}\u0000${callId}\u0000${digest}`
     const existing = this.#inflight.get(key)
     if (existing !== undefined) return existing as Promise<T>
@@ -570,7 +580,7 @@ export class FileHistory {
   // ordering has to come from here. Combined with lock(), one Workspace has exactly one writer.
   // Reads (read/readBlob) are left unlocked -- Git object reads are safe against concurrent writes.
   #withLock<T>(workspaceId: string, action: () => Promise<T>): Promise<T> {
-    if (!valid(workspaceId)) return Promise.reject(new Error('Workspace id is invalid.'))
+    if (!validWorkspace(workspaceId)) return Promise.reject(new RequestError('Workspace id is invalid.'))
     const previous = this.#locks.get(workspaceId) ?? Promise.resolve()
     const next = previous.then(action, action)
     this.#locks.set(workspaceId, next.then(() => undefined, () => undefined))
@@ -652,7 +662,7 @@ export class FileHistory {
   }
 
   #gitDir(workspaceId: string): string {
-    if (!valid(workspaceId)) throw new RequestError('Workspace id is invalid.')
+    if (!validWorkspace(workspaceId)) throw new RequestError('Workspace id is invalid.')
     return resolve(this.stateRoot, 'workspaces', workspaceId, 'history.git')
   }
 
