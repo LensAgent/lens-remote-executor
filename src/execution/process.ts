@@ -32,8 +32,10 @@ export function runProcess(
       windowsHide: true,
       detached: process.platform !== 'win32'
     })
-    let stdout = Buffer.alloc(0)
-    let stderr = Buffer.alloc(0)
+    const stdout: Buffer[] = []
+    const stderr: Buffer[] = []
+    let stdoutBytes = 0
+    let stderrBytes = 0
     let stdoutTruncated = false
     let stderrTruncated = false
     let totalTruncated = false
@@ -43,13 +45,15 @@ export function runProcess(
     let termination: Promise<void> | undefined
     const closed = new Promise<void>((accept) => child.once('close', () => accept()))
     const collect = (stream: 'stdout' | 'stderr', chunk: Buffer): void => {
-      const remaining = Math.max(0, outputLimitBytes - stdout.byteLength - stderr.byteLength)
+      const remaining = Math.max(0, outputLimitBytes - stdoutBytes - stderrBytes)
       const accepted = Math.min(remaining, chunk.byteLength)
       if (stream === 'stdout') {
-        stdout = Buffer.concat([stdout, chunk.subarray(0, accepted)])
+        if (accepted > 0) stdout.push(chunk.subarray(0, accepted))
+        stdoutBytes += accepted
         stdoutTruncated ||= accepted < chunk.byteLength
       } else {
-        stderr = Buffer.concat([stderr, chunk.subarray(0, accepted)])
+        if (accepted > 0) stderr.push(chunk.subarray(0, accepted))
+        stderrBytes += accepted
         stderrTruncated ||= accepted < chunk.byteLength
       }
       totalTruncated ||= accepted < chunk.byteLength
@@ -76,8 +80,8 @@ export function runProcess(
         resolve({
           exitCode: code ?? -1,
           signal: closeSignal,
-          stdout: stdout.toString(),
-          stderr: stderr.toString(),
+          stdout: Buffer.concat(stdout, stdoutBytes).toString(),
+          stderr: Buffer.concat(stderr, stderrBytes).toString(),
           timedOut,
           cancelled,
           durationMs: performance.now() - started,

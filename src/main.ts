@@ -27,6 +27,8 @@ import { asServiceError, serviceError } from './rpc-errors.js'
 import { RequestError } from './request-error.js'
 import { FileHistory, type ReplyValue } from './history.js'
 import { runProcess, processEnvironment } from './execution/process.js'
+import { commandLimits } from './execution/limits.js'
+import { drainServer } from './shutdown.js'
 
 type ObjectValue = Readonly<Record<string, unknown>>
 type UnaryCall = grpc.ServerUnaryCall<ObjectValue, ObjectValue>
@@ -299,6 +301,7 @@ if (!loopback(host) && process.env.EXECUTOR_TLS_ENABLED !== 'true') throw new Er
 // in step with the same constant in lens-core's src/adapters/executor.ts.
 const maxMessageBytes = 16 * 1024 * 1024
 let stopping = false
+const commandControllers = new Set<AbortController>()
 const server = new grpc.Server({
   'grpc.max_receive_message_length': maxMessageBytes,
   'grpc.max_send_message_length': maxMessageBytes
@@ -473,9 +476,9 @@ function stopGracefully(): void {
   stopping = true
   // The pair-file watcher holds no work open, but closing it keeps the shutdown tidy and symmetrical.
   access.close()
-  server.tryShutdown(() => {
-    void maintenance.close().then(() => audit.close()).then(() => process.exit(0), () => process.exit(1))
-  })
+  void drainServer(server, commandControllers, () => {
+    process.stderr.write('EXECUTOR_SHUTDOWN_TIMEOUT: command cancellation requested; waiting for remaining operations to finish.\n')
+  }).then(() => maintenance.close()).then(() => audit.close()).then(() => process.exit(0), () => process.exit(1))
 }
 
 /**
@@ -512,12 +515,18 @@ function requireLoopbackPeer(peer: string): void {
   if (!loopbackPeer(peer)) throw serviceError('Shutdown may only be requested from the local machine.', grpc.status.PERMISSION_DENIED)
 }
 
+function requireAcceptingWork(): void {
+  // Authorization and audit awaits may outlive the start of shutdown.
+  if (stopping) throw serviceError('Executor is stopping.', grpc.status.UNAVAILABLE)
+}
+
 
 function unary(handler: (request: ObjectValue, signal: AbortSignal, clientId?: string) => Promise<ObjectValue> | ObjectValue): (call: UnaryCall, callback: Callback) => void {
   return (call, callback) => {
     // Awaited rather than checked synchronously: approving a client on first contact writes the pair file, and
     // the handler must not run until that decision has been made.
     void (async () => {
+      if (stopping) { callback(serviceError('Executor is stopping.', grpc.status.UNAVAILABLE), null); return }
       const operationId = randomUUID()
       let claimed: ClaimedClient | null = null
       try { claimed = claimedClient(call.metadata) } catch { /* Invalid claims remain unauthenticated. */ }
@@ -547,12 +556,15 @@ function unary(handler: (request: ObjectValue, signal: AbortSignal, clientId?: s
         return
       }
       const controller = new AbortController()
-      call.once('cancelled', () => controller.abort(new Error('RPC cancelled.')))
+      const cancel = (): void => controller.abort(new Error('RPC cancelled.'))
+      call.once('cancelled', cancel)
+      const method = call.getPath().split('/').at(-1) ?? ''
+      if (method === 'RunCommand' || method === 'ChooseWorkspaceFolder') commandControllers.add(controller)
       try {
+        requireAcceptingWork()
         if (audited && !await record({ event_type: 'rpc_admitted', access_check_passed: true, client_verification_bypassed: access.autoVerify })) return
         const directories = await directoryPolicy?.authorize(claimed?.clientId, call.metadata.get('x-lens-core-credential')[0])
         if (directoryPolicy && audited && !await record({ event_type: 'directory_policy_authenticated', authenticated_client_id: claimed?.clientId })) return
-        const method = call.getPath().split('/').at(-1) ?? ''
         if (localFolderConsent && call.request.full_access === true) throw serviceError('Local folder consent does not permit full-access bypass.', grpc.status.PERMISSION_DENIED)
         if (businessMode) enforceBusinessPolicy(method, call.request)
         const permissions = directories === undefined ? [] : directoryOperationPermissions(method, call.request)
@@ -585,6 +597,9 @@ function unary(handler: (request: ObjectValue, signal: AbortSignal, clientId?: s
         const failure = asServiceError(error, controller.signal.aborted)
         if (audited && !await record({ event_type: denied ? 'resource_denied' : 'rpc_failed', ...(denied ? { reason_code: error.reasonCode } : {}), grpc_code: failure.code, access_check_passed: true, cancelled: controller.signal.aborted })) return
         callback(failure, null)
+      } finally {
+        commandControllers.delete(controller)
+        call.off('cancelled', cancel)
       }
     })()
   }
@@ -685,6 +700,7 @@ async function grep(request: ObjectValue, signal: AbortSignal): Promise<ObjectVa
 }
 
 async function command(request: ObjectValue, signal: AbortSignal): ReturnType<typeof runProcess> {
+  const limits = commandLimits(request)
   const roots = (await files.validateRoots(strings(request.workspace_paths))).paths
   const fullAccess = request.full_access === true
   const cwd = await files.existing(roots, optionalString(request.cwd) ?? '.', fullAccess)
@@ -693,8 +709,8 @@ async function command(request: ObjectValue, signal: AbortSignal): ReturnType<ty
     string(request.command),
     args,
     cwd,
-    positive(request.timeout_ms, 120000),
-    positive(request.output_limit_bytes, 1048576),
+    limits.timeoutMs,
+    limits.outputLimitBytes,
     signal,
     stringRecord(request.env)
   )
@@ -829,10 +845,6 @@ function stringRecord(value: unknown): Readonly<Record<string, string>> {
   if (value === undefined) return {}
   if (typeof value !== 'object' || value === null || Array.isArray(value) || Object.values(value).some((entry) => typeof entry !== 'string')) throw new RequestError('An environment map is invalid.')
   return value as Readonly<Record<string, string>>
-}
-
-function positive(value: unknown, fallback: number): number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : fallback
 }
 
 function range(value: unknown, fallback: number, minimum: number, maximum: number): number {
