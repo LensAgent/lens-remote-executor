@@ -42,15 +42,26 @@ jobs:
         run: pnpm run typecheck
       - name: Lint
         run: pnpm run lint
+      - name: Behavior tests
+        run: pnpm test
       - name: Build package
         run: pnpm run build
+      - name: Set up Go for BetterLeaks
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache: false
+      - name: Install BetterLeaks
+        run: go install github.com/betterleaks/betterleaks@v1.8.1
+      - name: Scan current worktree
+        run: pnpm run betterleaks
       - name: Scan for secrets
         run: pnpm run secret-scan
       - name: Publish package
         if: github.event_name == 'push' || inputs.publish == true
-        run: pnpm publish --access public --no-git-checks
+        run: pnpm publish --ignore-scripts --access public --no-git-checks
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
       - name: Dry-run package publish
         if: github.event_name == 'workflow_dispatch' && inputs.publish != true
-        run: pnpm publish --dry-run --access public --no-git-checks
+        run: pnpm publish --dry-run --ignore-scripts --access public --no-git-checks
