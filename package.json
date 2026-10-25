@@ -37,7 +37,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "eslint .",
     "secret-scan": "node scripts/secret-scan.mjs",
-    "test": "node --test \"src/**/*.test.ts\""
+    "betterleaks": "node scripts/betterleaks.mjs",
+    "test": "node --import tsx --test \"src/**/*.test.ts\""
   },
   "dependencies": {
     "@grpc/grpc-js": "1.14.4",

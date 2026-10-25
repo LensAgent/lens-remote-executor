@@ -15,6 +15,7 @@ import { queryAudit, AuditQueryError } from './audit-query.js'
 import { loopbackPeer, qualifiesForAutoApproval } from './access-policy.js'
 import { WorkspaceFiles, ResourceBoundaryError, writeAtomic, type PlannedChange } from './filesystem.js'
 import { EvidenceStore } from './evidence.js'
+import { IdleMaintenance } from './idle-maintenance.js'
 import { BusinessPolicyError, enforceBusinessPolicy, pathsOverlap } from './business-policy.js'
 import { FileOperationError, fileError, type FileEdit } from './file-edits.js'
 // A detached Executor outlives the program that started it and must not depend on that program's
@@ -284,8 +285,10 @@ if (process.env.EXECUTOR_STATE_DIR === undefined) {
 }
 const access = await ExecutorAccess.load(resolve(process.env.EXECUTOR_PAIR_PATH ?? 'config/pair.json'))
 const auditDirectory = resolve(process.env.EXECUTOR_AUDIT_DIR ?? 'audit')
-const audit = await AuditLog.create(auditDirectory)
-const evidence = new EvidenceStore(resolve(process.env.EXECUTOR_EVIDENCE_DIR ?? 'evidence'))
+const maintenance = new IdleMaintenance()
+const audit = await AuditLog.create(auditDirectory, maintenance)
+const evidence = new EvidenceStore(resolve(process.env.EXECUTOR_EVIDENCE_DIR ?? 'evidence'), maintenance)
+await evidence.initialize()
 
 if (!loopback(host) && process.env.EXECUTOR_TLS_ENABLED !== 'true') throw new Error('TLS is required when the Executor listens outside loopback.')
 
@@ -303,7 +306,7 @@ server.addService(loaded.lens.executor.v1.Executor.service, {
     if (clientId === undefined || access.autoVerify) throw serviceError('Audit queries require a verified declared client.', grpc.status.PERMISSION_DENIED)
     try {
       return await queryAudit(auditDirectory, clientId, string(request.project_id), string(request.task_id),
-        range(request.limit, 100, 1, 500), optionalString(request.cursor) ?? '')
+        range(request.limit, 100, 1, 500), optionalString(request.cursor) ?? '', path => maintenance.touch(path))
     } catch (error) {
       if (!(error instanceof AuditQueryError)) throw error
       const code = error.reason === 'invalid_cursor' ? grpc.status.INVALID_ARGUMENT
@@ -453,6 +456,10 @@ await new Promise<void>((accept, reject) => {
   server.bindAsync(address, serverCredentials, (error) => error === null ? accept() : reject(error))
 })
 process.stdout.write(`lens-executor listening at ${address}\n`)
+maintenance.start(error => {
+  const failures: unknown[] = error instanceof AggregateError ? error.errors : [error]
+  for (const failure of failures) process.stderr.write(`Executor storage maintenance failed: ${failure instanceof Error ? failure.message : String(failure)}\n`)
+})
 
 // The graceful stop a process manager is expected to use is the Shutdown RPC, not a signal. The
 // signal handlers stay for an interactive terminal and for anything that does send one.
@@ -464,7 +471,9 @@ function stopGracefully(): void {
   stopping = true
   // The pair-file watcher holds no work open, but closing it keeps the shutdown tidy and symmetrical.
   access.close()
-  server.tryShutdown(() => { void audit.close().then(() => process.exit(0), () => process.exit(1)) })
+  server.tryShutdown(() => {
+    void maintenance.close().then(() => audit.close()).then(() => process.exit(0), () => process.exit(1))
+  })
 }
 
 /**

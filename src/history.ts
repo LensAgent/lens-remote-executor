@@ -18,6 +18,8 @@ import { writeAtomic } from './filesystem.js'
 // meta.json blob plus the before/after blobs, reachable from refs/lens/calls/<call-id>. A ref per
 // Call keeps every recorded object reachable (loose objects with no ref are pruned by git gc) and
 // makes retention a single ref delete.
+// File bytes and metadata use native Git blobs; Git handles compression and delta packing.
+// Storage version 3 rejects the earlier zstd-wrapped blob layout instead of reinterpreting it.
 //
 // Metadata lives in Git too rather than in a sidecar database: the Executor stays at two pure-JS
 // dependencies, and there is only one store that can be inconsistent after a crash instead of two
@@ -39,7 +41,7 @@ export interface FileChange {
 export type ReplyValue = Readonly<Record<string, string | number | boolean>>
 
 export interface ChangeRecord {
-  readonly version: 1
+  readonly version: 3
   readonly workspaceId: string
   readonly callId: string
   readonly sequence: number
@@ -48,8 +50,7 @@ export interface ChangeRecord {
   readonly files: readonly FileChange[]
   // Digest of the request that produced this record, and the response that was sent for it. Together
   // they make a retried EditFile/PatchFile idempotent: the same Call id with the same digest replays
-  // the recorded reply instead of touching the file again. Empty/null on records written before this
-  // was recorded, which simply disables the replay path for them.
+  // the recorded reply instead of touching the file again. Empty/null when no reply was recorded.
   readonly requestDigest: string
   readonly reply: ReplyValue | null
 }
@@ -274,6 +275,7 @@ export class FileHistory {
   }
 
   async #prepare(workspaceId: string, callId: string, changes: readonly PendingChange[], request: { readonly digest: string; readonly reply: ReplyValue } | null): Promise<ChangeRecord> {
+    if (!valid(callId)) throw new Error('Call id is invalid.')
     const repository = await this.#repository(workspaceId)
     const sequence = await this.#nextSequence(workspaceId)
     const files = changes.map((change, ordinal) => ({
@@ -285,7 +287,7 @@ export class FileHistory {
       afterOid: change.after === null ? null : blobId(repository.hash, change.after)
     }))
     const record: ChangeRecord = {
-      version: 1,
+      version: 3,
       workspaceId,
       callId,
       sequence,
@@ -307,8 +309,11 @@ export class FileHistory {
   async read(workspaceId: string, callId: string): Promise<ChangeRecord | null> {
     if (!valid(callId)) throw new Error('Call id is invalid.')
     const repository = await this.#repository(workspaceId)
-    const raw = await this.#object(repository, `${reference(callId)}:meta.json`)
-    return raw === null ? null : asRecord(raw)
+    const commit = await this.#refValue(repository, reference(callId))
+    if (commit === null) return null
+    const raw = await this.#object(repository, `${commit}:meta.json`)
+    if (raw === null) throw new Error('A history record has an unsupported or damaged layout.')
+    return asRecord(raw)
   }
 
   readBlob(workspaceId: string, oid: string): Promise<Buffer | null> {
@@ -675,6 +680,12 @@ interface Repository {
 async function openRepository(gitDir: string): Promise<Repository> {
   await mkdir(dirname(gitDir), { recursive: true })
   const existing = await run('git', ['--git-dir', gitDir, 'rev-parse', '--show-object-format'])
+  if (existing.code === 0) {
+    const version = await run('git', ['--git-dir', gitDir, 'config', '--get', 'lens.storageVersion'])
+    if (version.code !== 0 || version.stdout.toString('utf8').trim() !== '3') {
+      throw new Error('Unsupported file history storage format; expected native Git storage version 3. Use a new state directory.')
+    }
+  }
   if (existing.code !== 0) {
     // sha256 is preferable and costs nothing here because this repository never interoperates with
     // any other. git older than 2.29 rejects the flag, so fall back to the default format.
@@ -686,6 +697,7 @@ async function openRepository(gitDir: string): Promise<Repository> {
     // Automatic gc in a long running server can repack at unpredictable moments; retention runs on
     // the Executor's own schedule instead.
     await git(gitDir, ['config', 'gc.auto', '0'])
+    await git(gitDir, ['config', 'lens.storageVersion', '3'])
   }
   const format = (existing.code === 0 ? existing : await run('git', ['--git-dir', gitDir, 'rev-parse', '--show-object-format'])).stdout.toString('utf8').trim()
   if (format !== 'sha1' && format !== 'sha256') throw new Error(`Unsupported Git object format '${format}'.`)
@@ -748,24 +760,32 @@ function run(command: string, args: readonly string[], input?: Buffer): Promise<
 }
 
 function asRecord(raw: Buffer): ChangeRecord {
-  const value: unknown = JSON.parse(raw.toString('utf8'))
+  const value: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(raw))
   if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('A history record is invalid.')
   const fields = value as Readonly<Record<string, unknown>>
-  const valid = fields.version === 1
-    && typeof fields.callId === 'string'
+  if (fields.version !== 3) throw new Error('Unsupported file history record format.')
+  const valid = typeof fields.callId === 'string'
     && typeof fields.workspaceId === 'string'
-    && typeof fields.sequence === 'number'
-    && typeof fields.status === 'string'
+    && Number.isSafeInteger(fields.sequence) && Number(fields.sequence) > 0
+    && ['PREPARED', 'COMMITTED', 'ABORTED', 'UNKNOWN'].includes(String(fields.status))
     && Array.isArray(fields.files)
-    && (fields.requestDigest === undefined || typeof fields.requestDigest === 'string')
+    && fields.files.every(isFileChange)
+    && typeof fields.requestDigest === 'string'
+    && (fields.reply === null || isReply(fields.reply))
   if (!valid) throw new Error('A history record is invalid.')
-  // requestDigest/reply are optional in stored JSON: a record written before idempotency was recorded
-  // simply has no replay information, which disables the replay path rather than breaking it.
-  return {
-    ...value as ChangeRecord,
-    requestDigest: typeof fields.requestDigest === 'string' ? fields.requestDigest : '',
-    reply: isReply(fields.reply) ? fields.reply : null
+  return value as ChangeRecord
+}
+
+function isFileChange(value: unknown): boolean {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
+  const file = value as Record<string, unknown>
+  if (!Number.isSafeInteger(file.ordinal) || Number(file.ordinal) < 0 || typeof file.absolutePath !== 'string'
+    || typeof file.rootPath !== 'string' || typeof file.existedBefore !== 'boolean') return false
+  for (const side of ['before', 'after']) {
+    const oid = file[`${side}Oid`]
+    if (oid !== null && (typeof oid !== 'string' || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(oid))) return false
   }
+  return file.existedBefore === (file.beforeOid !== null)
 }
 
 function isReply(value: unknown): value is ReplyValue {
