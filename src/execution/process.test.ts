@@ -28,6 +28,10 @@ test('command output is bounded across both streams while later output is draine
 })
 
 test('command cancellation and timeout finish only after terminating the process', async () => {
+  const alreadyCancelled = new AbortController()
+  const reason = new Error('request cancelled before launch')
+  alreadyCancelled.abort(reason)
+  await assert.rejects(runProcess(process.execPath, ['-e', 'setInterval(()=>{},1000)'], process.cwd(), 10000, 1024, alreadyCancelled.signal), error => error === reason)
   const controller = new AbortController()
   const cancelled = runProcess(process.execPath, ['-e', 'setInterval(()=>{},1000)'], process.cwd(), 10000, 1024, controller.signal)
   controller.abort()

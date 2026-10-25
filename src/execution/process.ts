@@ -24,6 +24,7 @@ export function runProcess(
   environment: Readonly<Record<string, string>> = {}
 ): Promise<ProcessResult> {
   return new Promise((resolve) => {
+    signal?.throwIfAborted()
     const started = performance.now()
     const child = spawn(command, args, {
       cwd,
