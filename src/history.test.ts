@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process'
 import childProcess from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdtemp, mkdir, readFile, rm, unlink, writeFile } from 'node:fs/promises'
+import fs from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { syncBuiltinESMExports } from 'node:module'
 import { join } from 'node:path'
@@ -186,3 +187,53 @@ test('history reads metadata from one immutable commit when a call ref changes c
     assert.equal(moved, true)
   } finally { mock.mock.restore(); syncBuiltinESMExports() }
 })
+
+for (const failure of ['first-write', 'second-write', 'observe', 'persist', 'after-write'] as const) {
+  test(`failed revert records the observed outcome and preserves its write error (${failure})`, async t => {
+    const { history, root, path } = await setup(t)
+    const second = join(root, 'second.txt')
+    const paths = failure === 'after-write' ? [path] : [path, second]
+    const before = Buffer.from('original')
+    const after = Buffer.from('changed')
+    const record = await history.prepare('workspace', 'change', paths.map(absolutePath => ({ absolutePath, rootPath: root, before, after })))
+    for (const target of paths) await writeFile(target, after)
+    await history.markCommitted(record)
+    const writeFailure = new Error('injected file write failure')
+    const originalRename = fs.rename
+    const originalRead = fs.readFile
+    const originalSpawn = childProcess.spawn
+    let failed = false
+    const rename = t.mock.method(fs, 'rename', async (...args: Parameters<typeof fs.rename>) => {
+      if (args[1] === (failure === 'first-write' || failure === 'after-write' ? path : second)) {
+        if (failure === 'after-write') await originalRename(...args)
+        failed = true
+        throw writeFailure
+      }
+      return originalRename(...args)
+    })
+    const read = t.mock.method(fs, 'readFile', (...args: Parameters<typeof fs.readFile>) => {
+      if (failure === 'observe' && failed && args[0] === path) throw new Error('injected observation failure')
+      return originalRead(...args)
+    })
+    const spawn = t.mock.method(childProcess, 'spawn', (...args: Parameters<typeof childProcess.spawn>) => {
+      if (failure === 'persist' && failed && args[1].includes('fast-import')) throw new Error('injected state failure')
+      return originalSpawn(...args)
+    })
+    syncBuiltinESMExports()
+    try {
+      await assert.rejects(history.revert('workspace', ['change'], 'revert', false, target => Promise.resolve(target)), error => error === writeFailure)
+    } finally {
+      rename.mock.restore(); read.mock.restore(); spawn.mock.restore(); syncBuiltinESMExports()
+    }
+    const stored = await history.read('workspace', 'revert')
+    assert.equal(stored?.status, failure === 'first-write' ? 'ABORTED' : failure === 'after-write' ? 'COMMITTED' : failure === 'second-write' ? 'UNKNOWN' : 'PREPARED')
+    assert.deepEqual(await readFile(path), failure === 'first-write' ? after : before)
+    if (failure !== 'after-write') assert.deepEqual(await readFile(second), after)
+    if (failure === 'second-write' || failure === 'observe' || failure === 'persist') {
+      const described = await history.describe('workspace', ['revert'], target => Promise.resolve(target))
+      assert.equal(described.calls[0]?.status, 'UNKNOWN')
+      assert.ok(described.conflicts.some(conflict => conflict.reason === 'unresolved'))
+      assert.equal(described.revertable, false)
+    }
+  })
+}

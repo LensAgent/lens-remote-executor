@@ -520,7 +520,11 @@ export class FileHistory {
         else await writeAtomic(change.absolutePath, change.after)
       }
     } catch (error) {
-      await this.#restatus(record, 'ABORTED')
+      // A later file may fail after earlier files were restored. Judge the bytes
+      // under the existing Workspace lock; taking resolvePending's lock here
+      // would deadlock. If observation or persistence fails, leave the last
+      // durable record available for recovery and preserve the write failure.
+      try { await this.#resolvePending(record) } catch { /* The original write error takes precedence. */ }
       throw error
     }
     await this.#restatus(record, 'COMMITTED')
