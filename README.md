@@ -29,7 +29,7 @@ EXECUTOR_ALLOWED_PARENT_DIR="$HOME" EXECUTOR_AUTO_VERIFY=true pnpm run dev
 
 `EXECUTOR_ALLOWED_PARENT_DIR` 限定可浏览/创建 Workspace 的根目录，未设置时默认为进程自身的 `cwd()`。使用 `$HOME` 而不是仓库目录，是因为 WebUI 的 "New Project" 文件夹浏览器直接把该目录作为默认起始位置——设为仓库目录会让浏览器只能看到这一个 checkout，设为 `$HOME` 才能匹配原生 Finder/Explorer"默认从主目录开始"的习惯。`EXECUTOR_AUTO_VERIFY=true` 仅用于受控本地开发，跳过 `config/pair.json` 的人工审批；生产部署应省略该变量并手动审批调用方。
 
-`EXECUTOR_STATE_DIR` 指定文件历史的存放位置，未设置时默认为进程 `cwd()` 下的 `executor-state/`。每个 Workspace 一个裸 Git 仓库（`workspaces/<workspace-id>/history.git`）加一个单调 `sequence` 文件，目录根下另有 `executor.lock`（单写者 pid）和 `state.json`（该存储的稳定身份）；该目录位于 Workspace 之外，本服务从不接触用户自己的 `.git`。
+`EXECUTOR_STATE_DIR` 指定文件历史的存放位置，未设置时默认为进程 `cwd()` 下的 `executor-state/`。每个 Workspace 一个裸 Git 仓库（`workspaces/<workspace-id>/history.git`）加一个单调 `sequence` 文件，目录根下另有 `executor.lock`（单写者 pid）和 `state.json`（该存储的稳定身份）；该目录位于 Workspace 之外，本服务从不接触用户自己的 `.git`。历史仓库的 `lens.storageVersion=3` 与记录的 `version: 3` 标记当前原生 Git 格式。此前的 zstd 历史（version 2）及无标记旧仓库会被明确拒绝，不能直接复用。
 
 **这个目录不是缓存。** 它保存文件历史的唯一副本：删除它等于放弃所有可 revert 的历史（Workspace 里的文件本身不受影响）。因此它对工作树的正确性不是必需的，但如果 revert 能力有价值就应当纳入备份。存储被替换后可以从 `Health` 的 `state_id` 变化识别，此时 revert 会报 `no_history` 而不是含糊的 `missing_record`。
 
@@ -53,7 +53,7 @@ EXECUTOR_ALLOWED_PARENT_DIR=/srv/workspaces node dist/main.js
 
 - `ReadFile`/`EditFile`/`PatchFile`/`RevertCall`/`DescribeCallHistory`/`Glob`/`Grep`/`BrowseProject` 通过 `src/filesystem.ts` 的 `WorkspaceFiles` 做路径校验。普通访问的 Workspace 根目录必须位于允许父目录内，目标必须落在这些根目录内；`full_access=true` 明确放开这些文件路径边界，调用方仍须授权该访问。
 - `RunCommand` **不提供 OS 级沙箱**：命令本身可以是任意可执行文件（包括 `bash`/`pwsh`/`sh` 等解释器），一旦启动，其行为完全由该命令自身决定，不受 Workspace 边界约束——校验只发生在命令的起始 `cwd` 上。生产部署必须把这当作等同于该 OS 账户完整文件系统权限的信任边界，不能把 Workspace 校验当作强隔离。
-- `EditFile`/`PatchFile` 必须带 `workspace_id` 和 `call_id`：本服务在写盘**之前**把修改前后的精确字节记进自己的文件历史（`src/history.ts`），写盘后再确认该记录。修改前后的内容不回传给 `lens-core`，`lens-core` 也不保存文件字节或对象 id。中途崩溃会留下一条 `PREPARED` 记录；因为两侧对象 id 都已记下，事后哈希磁盘内容即可判定写入是否落盘（`COMMITTED`/`ABORTED`），两者都不匹配则记为 `UNKNOWN` 且默认不可 revert，本服务不会自动重试。
+- `EditFile`/`PatchFile` 必须带 `workspace_id` 和 `call_id`：本服务在写盘**之前**把修改前后的精确字节记进自己的文件历史（`src/history.ts`），写盘后再确认该记录。修改前后的内容不回传给 `lens-core`，`lens-core` 也不保存文件字节或对象 id。中途崩溃会留下一条 `PREPARED` 记录；原生 Git blob OID 标识修改前后的精确字节；按同一 Git 对象格式计算磁盘内容的 blob OID 即可判定写入是否落盘（`COMMITTED`/`ABORTED`），两者都不匹配则记为 `UNKNOWN` 且默认不可 revert，本服务不会自动重试。
 - `RevertCall` 按本服务自己的 per-Workspace `sequence` 逆序还原，先对涉及的每个路径做完整 preflight：磁盘上的内容必须仍然是该 Call 写下的那份。任何一处不符就返回 `conflicts` 且**什么都不写**，除非显式传 `force=true`。因此"文件在这之后被别人改过"或"调用方漏掉了链条中间的某个 Call"都会得到拒绝，而不是被覆盖。revert 自身也作为一次变更被记录，所以 revert 可以被 revert。冲突原因有 `content_changed`、`unresolved`、`missing_record`、`outside_workspace` 四种；`force` 只豁免前两种，**永不豁免 `outside_workspace`**——那是 Workspace 边界，不是内容分歧。
 - `DescribeCallHistory` 回答"现在执行 `RevertCall` 会发生什么"，跑的是同一套模拟但不写任何东西（`PREPARED` 的判定只计算不落盘），因此可以被反复轮询。它的结论是快照：任何后续写入都能让它失效，`RevertCall` 因此总会自己重新模拟。
 - `DeleteCallHistory` 删掉这些 Call 的 ref 并跑一次 `git gc --prune=now`。历史只在调用方显式要求时回收，本服务不自己按时间或体积过期。
@@ -130,3 +130,28 @@ Shutdown  -> { status: "stopping", ... }，随后进程退出
 ## 许可证
 
 本项目使用 [MIT License](./LICENSE)。
+
+## 持久化载荷格式
+
+Evidence 和审计先保存原始字节。Executor 进程拥有一个后台维护队列，每分钟检查一次；某个文件连续 30 分钟没有写入或业务读取后，才使用 Node 原生异步 zstd（level 19、frame checksum）冷却。全进程最多运行一个维护任务，压缩在线程池执行。重启会为现有可维护文件重新给予 30 分钟宽限期。共享审计目录中仅冷却自己的活动段、封存段，或能以 ESRCH 确认原 PID 已退出的遗留活动段；没有 owner 的旧活动段、EPERM 和 PID 复用均保守跳过。压缩数据直接保存为二进制，协议图片和分页游标的 Base64 编码不受影响。
+
+| 存储 | 物理格式与读取合同 |
+|---|---|
+| Evidence | `<id>.blob` 保存返回字节，`<id>.receipt.blob` 保存 receipt JSON。16 字节头为 ASCII `LENSOBJ2`、uint32LE encoding（0=raw、1=zstd）、uint32LE 原文长度。冷热替换保持路径稳定。先 payload fsync，再 receipt fsync，SHA-256 和大小始终描述原文。单个对象最多 64 MiB 原文。 |
+| 审计 | `<segment-id>.p<PID>.active.zlog`（活动段）或 `<segment-id>.p<PID>.zlog`（封存段）。8 字节 ASCII `LENSZLG2` 后重复 12 字节块头（stored length、original length、encoding，均为 uint32LE）和相应正文。每块原文最多 4 MiB，JSONL 记录可以跨块；前台追加使用 raw，冷却后可混合 raw 与 zstd 块。 |
+| 文件历史 | Git tree 中的 `meta.json` 保存原始 JSON，`<ordinal>.before`、`<ordinal>.after` 保存修改前后的原始字节。Git 负责原生 blob、pack/delta、refs、CAS、可达性与 GC，不添加额外 zstd。 |
+
+审计 append 串行执行，整条记录所有块写完并 fsync 后才确认成功。关闭仅将活动段重命名为封存段，不立即压缩。后台冷却在写入队列之外生成临时文件，发布时重新核对活动 generation 和源文件身份，并进入同一写入队列，避免覆盖新追加记录。Evidence 也在发布前核对源文件；文件被删除或替换时放弃旧压缩结果。后台维护不新增删除或保留策略，进程关闭时停止调度并等待正在运行的工作退出。
+
+冷热转换保持逻辑字节、segment、sequence、hash chain 和规范化游标身份。活动段因崩溃留下的不完整末尾块或末尾 JSONL 记录报告 `incomplete_tail`；封存段残缺尾部、无效编码、原文长度错误及冷块 checksum 错误报告 integrity 错误。查询仍按原文字节限制 32 MiB 扫描、1 MiB 返回；审计查询会更新所读取段的活动时间。Evidence 和审计的冷数据可直接读取，读取不要求等待预热。对象头和正文使用同一个文件句柄，避免路径替换导致混读。
+
+格式切换不执行自动迁移或删除。请为新版本使用新的 Evidence 和审计目录并保留旧目录备份；原生 Git version 3 历史可继续使用。zstd Git history version 2、无标记旧 Git history、Evidence `.bin`/`.json`/`.zst` 以及旧审计 `.jsonl`/`LENSZLG1` 会被拒绝。配置、配对信息、状态身份、索引、序号和工作区原文件保持原有格式。
+
+构建后可只读解码冷热对象或日志，输出原始二进制字节或审计 JSONL：
+
+```sh
+node dist/decode-storage.js snapshot.blob > snapshot.bin
+node dist/decode-storage.js segment.zlog > segment.jsonl
+```
+
+Git 历史使用原生 `cat-file blob <oid>` 或 `show <ref>:meta.json` 读取。对象解码最多 64 MiB，日志 CLI 单次解码最多 256 MiB；日志 CLI 拒绝不完整的物理块，审计查询额外检查逻辑记录和哈希链。解码文件可能包含敏感原文，按原数据的访问规则保存。验证命令为 `pnpm test`、`pnpm run typecheck`、`pnpm run lint`、`pnpm run build`；每次构建成功后运行 `pnpm run betterleaks`，扫描当前可提交文件（含新增未跟踪文件），输出使用 `--redact`。

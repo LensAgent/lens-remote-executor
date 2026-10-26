@@ -1,0 +1,188 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import childProcess from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { mkdtemp, mkdir, readFile, rm, unlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { syncBuiltinESMExports } from 'node:module'
+import { join } from 'node:path'
+import { test, type TestContext } from 'node:test'
+import { FileHistory } from './history.ts'
+import { encodeBytes, encodeJson } from './storage-codec.ts'
+
+async function setup(t: TestContext) {
+  const directory = await mkdtemp(join(tmpdir(), 'lens-history-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const root = join(directory, 'files')
+  await mkdir(root)
+  const history = new FileHistory(join(directory, 'state'))
+  const path = join(root, 'target.txt')
+  const gitDir = join(history.stateRoot, 'workspaces', 'workspace', 'history.git')
+  const git = (args: string[], input?: Buffer) => execFileSync('git', ['--git-dir', gitDir, ...args], { input, windowsHide: true })
+  const prepare = (callId: string, before: Buffer | null, after: Buffer | null) => history.prepare('workspace', callId, [{ absolutePath: path, rootPath: root, before, after }], { digest: callId, reply: { ok: true } })
+  const validate = (target: string) => { assert.equal(target, path); return Promise.resolve(target) }
+  return { history, root, path, gitDir, git, prepare, validate }
+}
+
+test('history stores native Git blobs and resolves prepared writes using original bytes, including deletion', async t => {
+  const { history, path, git, prepare } = await setup(t)
+  const before = Buffer.from([0, 255, 10, 128, 1])
+  const after = Buffer.from('A new body\0'.repeat(200))
+  await writeFile(path, before)
+  const record = await prepare('write', before, after)
+  const file = record.files[0]
+  assert.ok(file?.afterOid && file.beforeOid)
+  assert.equal(record.version, 3)
+  assert.equal(file.afterOid, git(['hash-object', '--stdin'], after).toString().trim())
+  const stored = git(['cat-file', 'blob', file.afterOid])
+  assert.deepEqual(stored, after)
+  assert.deepEqual(git(['show', 'refs/lens/calls/write:0.before']), before)
+  assert.deepEqual(await history.readBlob('workspace', file.beforeOid), before)
+  const metadata: unknown = JSON.parse(git(['show', 'refs/lens/calls/write:meta.json']).toString('utf8'))
+  assert.deepEqual(metadata, record)
+  assert.equal((await history.describe('workspace', ['write'], target => Promise.resolve(target))).calls[0]?.status, 'ABORTED')
+  assert.equal((await history.read('workspace', 'write'))?.status, 'PREPARED')
+  await writeFile(path, after)
+  assert.deepEqual(await history.replay('workspace', 'write', 'write'), { ok: true })
+  assert.equal((await history.read('workspace', 'write'))?.status, 'COMMITTED')
+  await assert.rejects(history.replay('workspace', 'write', 'different'), /different arguments/u)
+  const deletion = await prepare('delete-file', after, null)
+  await unlink(path)
+  assert.equal((await history.resolvePending(deletion)).status, 'COMMITTED')
+})
+
+test('revert shares describe simulation, preserves exact bytes and can itself be reverted', async t => {
+  const { history, path, prepare, validate } = await setup(t)
+  const original = Buffer.from([255, 0, 10, 128])
+  const middle = Buffer.from('middle')
+  const final = Buffer.from('final')
+  await writeFile(path, original)
+  const first = await prepare('first', original, middle)
+  await writeFile(path, middle)
+  await history.markCommitted(first)
+  const second = await prepare('second', middle, final)
+  await writeFile(path, final)
+  await history.markCommitted(second)
+  assert.equal((await history.describe('workspace', ['first'], validate)).conflicts[0]?.reason, 'content_changed')
+  assert.equal((await history.describe('workspace', ['first', 'second'], validate)).revertable, true)
+  const restored = await history.revert('workspace', ['first', 'second'], 'revert', false, validate)
+  assert.equal(restored.conflicts.length, 0)
+  assert.deepEqual(await readFile(path), original)
+  await history.revert('workspace', ['revert'], 'redo', false, validate)
+  assert.deepEqual(await readFile(path), final)
+  assert.deepEqual(await history.delete('workspace', ['first', 'second', 'missing']), { deleted: 2, missing: 1 })
+  assert.equal(await history.read('workspace', 'first'), null)
+  assert.equal((await history.read('workspace', 'redo'))?.status, 'COMMITTED')
+})
+
+test('unknown writes and force cannot bypass workspace validation', async t => {
+  const { history, path, prepare, validate } = await setup(t)
+  const before = Buffer.from('before')
+  await writeFile(path, before)
+  const record = await prepare('unknown', before, Buffer.from('after'))
+  await writeFile(path, Buffer.from('external edit'))
+  assert.equal((await history.resolvePending(record)).status, 'UNKNOWN')
+  assert.equal((await history.describe('workspace', ['unknown'], validate)).conflicts[0]?.reason, 'unresolved')
+  const denied = await history.revert('workspace', ['unknown'], 'denied', true, () => Promise.reject(new Error('outside')))
+  assert.equal(denied.conflicts[0]?.reason, 'outside_workspace')
+  assert.equal(await readFile(path, 'utf8'), 'external edit')
+  await history.revert('workspace', ['unknown'], 'forced', true, validate)
+  assert.deepEqual(await readFile(path), before)
+})
+
+test('empty content stays distinct from an absent file through pending recovery and revert', async t => {
+  const { history, path, prepare, validate } = await setup(t)
+  await prepare('create-empty', null, Buffer.alloc(0))
+  assert.equal((await history.describe('workspace', ['create-empty'], validate)).calls[0]?.status, 'ABORTED')
+  await writeFile(path, Buffer.alloc(0))
+  assert.deepEqual(await history.replay('workspace', 'create-empty', 'create-empty'), { ok: true })
+  await history.revert('workspace', ['create-empty'], 'remove-empty', false, validate)
+  await assert.rejects(readFile(path), { code: 'ENOENT' })
+  await history.revert('workspace', ['remove-empty'], 'restore-empty', false, validate)
+  assert.deepEqual(await readFile(path), Buffer.alloc(0))
+})
+
+test('history rejects legacy storage and unsupported record versions without rewriting them', async t => {
+  const { history, gitDir, git, prepare } = await setup(t)
+  const record = await prepare('first', null, Buffer.from('data'))
+  const legacy = Buffer.from(JSON.stringify({ ...record, version: 1 }))
+  const metaOid = git(['hash-object', '-w', '--stdin'], legacy).toString().trim()
+  const tree = git(['mktree'], Buffer.from(`100644 blob ${metaOid}\tmeta.json\n`)).toString().trim()
+  const commit = git(['-c', 'user.name=Storage Test', '-c', 'user.email=test@localhost', 'commit-tree', tree, '-m', 'legacy']).toString().trim()
+  git(['update-ref', 'refs/lens/calls/first', commit])
+  await assert.rejects(history.read('workspace', 'first'), /Unsupported file history record/u)
+  git(['config', '--unset', 'lens.storageVersion'])
+  const reopened = new FileHistory(history.stateRoot)
+  await assert.rejects(reopened.read('workspace', 'first'), /Unsupported file history storage/u)
+  assert.equal(execFileSync('git', ['--git-dir', gitDir, 'rev-parse', 'refs/lens/calls/first']).toString().trim(), commit)
+})
+
+test('native history rejects zstd version 2 before reading or mutating its records', async t => {
+  const { history, gitDir, git, prepare, path, root, validate } = await setup(t)
+  const raw = Buffer.from('previous zstd history')
+  const record = await prepare('stored', null, raw)
+  const compressedOid = git(['hash-object', '-w', '--stdin'], encodeBytes(raw)).toString().trim()
+  const metadata = encodeJson({ ...record, version: 2, files: [{ ...record.files[0],
+    afterOid: compressedOid, beforeSha256: null, beforeSize: null,
+    afterSha256: createHash('sha256').update(raw).digest('hex'), afterSize: raw.length
+  }] })
+  const metaOid = git(['hash-object', '-w', '--stdin'], metadata).toString().trim()
+  const tree = git(['mktree'], Buffer.from(`100644 blob ${compressedOid}\t0.after.zst\n100644 blob ${metaOid}\tmeta.json.zst\n`)).toString().trim()
+  const commit = git(['-c', 'user.name=Storage Test', '-c', 'user.email=test@localhost', 'commit-tree', tree, '-m', 'zstd history']).toString().trim()
+  git(['update-ref', 'refs/lens/calls/stored', commit])
+  git(['config', 'lens.storageVersion', '2'])
+  const previousConfig = await readFile(join(gitDir, 'config'))
+  const previousSequence = await readFile(join(gitDir, '..', 'sequence'))
+  const reopened = new FileHistory(history.stateRoot)
+  const rejectFormat = /Unsupported file history storage format/u
+  await assert.rejects(reopened.read('workspace', 'stored'), rejectFormat)
+  await assert.rejects(reopened.readBlob('workspace', compressedOid), rejectFormat)
+  await assert.rejects(reopened.replay('workspace', 'stored', 'stored'), rejectFormat)
+  await assert.rejects(reopened.describe('workspace', ['stored'], validate), rejectFormat)
+  await assert.rejects(reopened.revert('workspace', ['stored'], 'revert', true, validate), rejectFormat)
+  await assert.rejects(reopened.prepare('workspace', 'new', [{ absolutePath: path, rootPath: root, before: null, after: raw }]), rejectFormat)
+  await assert.rejects(reopened.delete('workspace', ['stored']), rejectFormat)
+  assert.deepEqual(await readFile(join(gitDir, 'config')), previousConfig)
+  assert.deepEqual(await readFile(join(gitDir, '..', 'sequence')), previousSequence)
+  assert.equal(git(['rev-parse', 'refs/lens/calls/stored']).toString().trim(), commit)
+  assert.deepEqual(git(['cat-file', 'blob', metaOid]), metadata)
+  // Even a wrongly changed marker must not turn a zstd tree into "missing history".
+  git(['config', 'lens.storageVersion', '3'])
+  await assert.rejects(new FileHistory(history.stateRoot).read('workspace', 'stored'), /unsupported or damaged layout/u)
+})
+
+test('Git GC prunes deleted call blobs while keeping retained native history readable', async t => {
+  const { history, git, prepare } = await setup(t)
+  const removed = await prepare('removed', null, Buffer.from('unreferenced snapshot'))
+  const retained = await prepare('retained', null, Buffer.from('retained snapshot'))
+  await history.markCommitted(removed)
+  await history.markCommitted(retained)
+  const removedOid = removed.files[0]?.afterOid
+  const retainedOid = retained.files[0]?.afterOid
+  assert.ok(removedOid && retainedOid)
+  assert.deepEqual(await history.delete('workspace', ['removed']), { deleted: 1, missing: 0 })
+  assert.throws(() => git(['cat-file', '-e', removedOid]), /Command failed/u)
+  assert.deepEqual(await history.readBlob('workspace', retainedOid), Buffer.from('retained snapshot'))
+  assert.equal(git(['for-each-ref', '--format=%(refname)', 'refs/lens/staging/']).toString(), '')
+})
+
+test('history reads metadata from one immutable commit when a call ref changes concurrently', async t => {
+  const { history, git, prepare } = await setup(t)
+  const expected = await prepare('original', null, Buffer.from('original snapshot'))
+  await prepare('replacement', null, Buffer.from('replacement snapshot'))
+  const replacement = git(['rev-parse', 'refs/lens/calls/replacement']).toString().trim()
+  const originalSpawn = childProcess.spawn
+  let moved = false
+  const mock = t.mock.method(childProcess, 'spawn', (...args: Parameters<typeof childProcess.spawn>) => {
+    if (!moved && args[1].includes('cat-file')) {
+      moved = true
+      git(['update-ref', 'refs/lens/calls/original', replacement])
+    }
+    return originalSpawn(...args)
+  })
+  syncBuiltinESMExports()
+  try {
+    assert.deepEqual(await history.read('workspace', 'original'), expected)
+    assert.equal(moved, true)
+  } finally { mock.mock.restore(); syncBuiltinESMExports() }
+})
