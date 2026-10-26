@@ -4,7 +4,7 @@ export class BusinessPolicyError extends Error {
   readonly reasonCode = 'BUSINESS_MODE_RESTRICTION'
 }
 
-const readOnlyMethods = new Set(['Health', 'ReadFile', 'ViewImage', 'Glob', 'Grep', 'BrowseProject', 'ListAllowedParent', 'ValidateWorkspacePaths', 'QueryTaskAudit'])
+const readOnlyMethods = new Set(['Health', 'ReadFile', 'ReadPdf', 'ViewImage', 'Glob', 'Grep', 'BrowseProject', 'ListAllowedParent', 'ValidateWorkspacePaths', 'QueryTaskAudit'])
 
 /** Server-owned opt-in policy. Pairing still does not identify an employee. */
 export function enforceBusinessPolicy(method: string, request: Readonly<Record<string, unknown>>): void {

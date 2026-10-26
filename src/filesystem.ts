@@ -30,6 +30,27 @@ export interface PlannedChange {
 export class WorkspaceFiles {
   readonly #parent: Promise<string>
 
+  async pdfBytes(paths: readonly string[], path: string, fullAccess: boolean, signal: AbortSignal): Promise<Uint8Array> {
+    signal.throwIfAborted()
+    const target = await this.existing(paths, path, fullAccess)
+    const handle = await open(target, 'r')
+    try {
+      const info = await handle.stat()
+      const maximum = 32 * 1024 * 1024
+      if (!info.isFile() || info.size > maximum) throw new Error('PDF must be a regular file no larger than 32 MiB.')
+      const bytes = Buffer.alloc(info.size + 1)
+      let length = 0
+      while (length < bytes.length) {
+        signal.throwIfAborted()
+        const read = await handle.read(bytes, length, bytes.length - length, null)
+        if (!read.bytesRead) break
+        length += read.bytesRead
+      }
+      if (length !== info.size || !bytes.subarray(0, Math.min(length, 1024)).includes(Buffer.from('%PDF-'))) throw new Error('File changed during reading or is not a PDF.')
+      return bytes.subarray(0, length)
+    } finally { await handle.close() }
+  }
+
   constructor(readonly allowedParent: string, readonly allowedDirectories?: readonly DirectoryGrant[], readonly requiredPermissions: readonly DirectoryPermission[] = [], readonly consentedRoots: readonly string[] = []) {
     this.#parent = realpath(allowedParent)
   }

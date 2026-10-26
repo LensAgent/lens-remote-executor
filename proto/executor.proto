@@ -8,6 +8,7 @@ service Executor {
   rpc Identity(IdentityRequest) returns (IdentityResponse);
   rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
   rpc ReadFile(ReadFileRequest) returns (ReadFileResponse);
+  rpc ReadPdf(ReadPdfRequest) returns (ReadPdfResponse);
   rpc ViewImage(ReadFileRequest) returns (ViewImageResponse);
   rpc EditFile(EditFileRequest) returns (FileChangeResponse);
   rpc PatchFile(PatchFileRequest) returns (FileChangeResponse);
@@ -85,6 +86,27 @@ message ReadFileResponse {
   string kind = 7; // file | directory; directory content lists sorted names, with / for directories.
   int64 total_entries = 8; // Directory entry count, zero for a file.
   EvidenceReceipt evidence = 9;
+}
+message ReadPdfRequest {
+  repeated string workspace_paths = 1;
+  string path = 2;
+  bool full_access = 3;
+  int32 start_page = 4; // 1-based, default 1.
+  int32 end_page = 5; // Inclusive; default start + 9, maximum 20 pages per request.
+  int32 max_chars = 6; // Default 60000, maximum 200000 UTF-16 code units.
+}
+message PdfPage {
+  int32 page = 1;
+  string text = 2;
+  repeated string warnings = 3;
+}
+message ReadPdfResponse {
+  string file_hash = 1;
+  int32 page_count = 2;
+  repeated PdfPage pages = 3;
+  bool truncated = 4;
+  int32 next_page = 5; // May equal the last returned page if its text was truncated.
+  EvidenceReceipt evidence = 6; // Evidence covers returned page text, not original PDF bytes.
 }
 
 // Metadata only; filtered server-side to the requesting declared pairing identity.

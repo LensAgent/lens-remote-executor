@@ -1,0 +1,96 @@
+import { Worker } from 'node:worker_threads'
+import { createHash } from 'node:crypto'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+export interface PdfResult {
+  readonly file_hash: string
+  readonly page_count: number
+  readonly pages: readonly { page: number; text: string; warnings: readonly string[] }[]
+  readonly truncated: boolean
+  readonly next_page: number
+}
+
+// Only bytes cross the worker boundary. The parser never receives an authorized
+// Workspace filesystem path or URL. PDF actions are never executed.
+const parser = `
+(async () => {
+  const { parentPort, workerData } = await import('node:worker_threads');
+  const { getDocument } = await import(workerData.module);
+  const task = getDocument({ data: new Uint8Array(workerData.bytes), isEvalSupported: false, useSystemFonts: false, disableFontFace: true, stopAtErrors: true, cMapUrl: workerData.cmaps, cMapPacked: true, standardFontDataUrl: workerData.fonts });
+  try {
+    const pdf = await task.promise;
+    if (pdf.numPages > 2000) throw Error('PDF exceeds the 2000-page document limit.');
+    if (workerData.start > pdf.numPages) throw Error('start_page exceeds the PDF page count.');
+    const end = Math.min(pdf.numPages, workerData.end);
+    const pages = [];
+    let remaining = workerData.max;
+    let truncated = false;
+    let next = end < pdf.numPages ? end + 1 : 0;
+    for (let number = workerData.start; number <= end; number++) {
+      const page = await pdf.getPage(number);
+      const content = await page.getTextContent();
+      const parts = [];
+      let length = 0;
+      let cut = false;
+      let hasText = false;
+      for (const item of content.items) {
+        if (!('str' in item)) continue;
+        if (item.str.trim()) hasText = true;
+        const text = item.str + (item.hasEOL ? '\\n' : ' ');
+        if (length + text.length > remaining) {
+          let limit = remaining - length;
+          if (limit > 0 && /[\\uD800-\\uDBFF]/.test(text[limit - 1])) limit--;
+          parts.push(text.slice(0, limit));
+          cut = true;
+          break;
+        }
+        parts.push(text);
+        length += text.length;
+      }
+      const text = parts.join('').trim();
+      pages.push({ page: number, text, warnings: [...(!hasText ? ['NO_EXTRACTABLE_TEXT_POSSIBLE_OCR_REQUIRED'] : []), ...(cut ? ['PAGE_TEXT_TRUNCATED'] : [])] });
+      remaining -= text.length;
+      page.cleanup();
+      if (cut || remaining <= 0) { next = cut ? number : number < pdf.numPages ? number + 1 : 0; truncated = cut || next !== 0; break; }
+    }
+    parentPort.postMessage({ result: { page_count: pdf.numPages, pages, truncated: truncated || end < pdf.numPages, next_page: next } });
+  } finally { await task.destroy(); }
+})().catch(async error => (await import('node:worker_threads')).parentPort.postMessage({ error: error.name === 'PasswordException' ? 'Encrypted PDF is not supported. Provide an unencrypted copy.' : 'PDF parsing failed: ' + error.message }));
+`
+
+let activeParsers = 0
+
+export async function extractPdf(bytes: Uint8Array, startPage: number, endPage: number, maxChars: number, signal: AbortSignal): Promise<PdfResult> {
+  signal.throwIfAborted()
+  if (!Number.isSafeInteger(startPage) || startPage < 1 || !Number.isSafeInteger(endPage) || endPage < startPage || endPage - startPage >= 20) throw new Error('Read 1 to 20 pages per request using positive start_page/end_page.')
+  if (!Number.isSafeInteger(maxChars) || maxChars < 100 || maxChars > 200000) throw new Error('max_chars must be between 100 and 200000.')
+  if (activeParsers >= 2) throw new Error('PDF parser is busy; retry after the current requests finish.')
+  const module = import.meta.resolve('pdfjs-dist/legacy/build/pdf.mjs')
+  const assets = dirname(dirname(dirname(fileURLToPath(module))))
+  const worker = new Worker(parser, { eval: true, workerData: { module, bytes, start: startPage, end: endPage, max: maxChars, cmaps: join(assets, 'cmaps').replaceAll('\\', '/') + '/', fonts: join(assets, 'standard_fonts').replaceAll('\\', '/') + '/' }, resourceLimits: { maxOldGenerationSizeMb: 256 } })
+  activeParsers += 1
+  return new Promise<PdfResult>((resolve, reject) => {
+    let settled = false
+    const finish = (error?: Error, result?: PdfResult): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal.removeEventListener('abort', abort)
+      void worker.terminate().finally(() => { activeParsers -= 1 })
+      if (error) reject(error)
+      else if (result) resolve(result)
+    }
+    const abort = (): void => finish(new Error('PDF extraction cancelled.'))
+    const timer = setTimeout(() => finish(new Error('PDF extraction exceeded the 30-second limit.')), 30000)
+    signal.addEventListener('abort', abort, { once: true })
+    if (signal.aborted) abort()
+    worker.once('error', error => finish(error))
+    worker.once('exit', () => finish(new Error('PDF parser terminated without a result.')))
+    worker.once('message', (message: { error?: string; result?: Omit<PdfResult, 'file_hash'> }) => {
+      if (message.error) finish(new Error(message.error))
+      else if (message.result) finish(undefined, { ...message.result, file_hash: `sha256:${createHash('sha256').update(bytes).digest('hex')}` })
+      else finish(new Error('PDF parser returned no result.'))
+    })
+  })
+}
