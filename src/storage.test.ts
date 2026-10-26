@@ -161,7 +161,7 @@ test('audit follows the same sealed identity when close races with lstat or open
   }
 })
 
-test('audit scan and return limits count decoded bytes', async t => {
+test('audit bounds individual decoded records and returned events', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'lens-audit-limit-'))
   t.after(() => rm(directory, { recursive: true, force: true }))
   const audit = await AuditLog.create(directory)
@@ -176,6 +176,40 @@ test('audit scan and return limits count decoded bytes', async t => {
     for (let index = 0; index < 9; index += 1) await writeBlocks(output, Buffer.alloc(MAX_BLOCK_BYTES, 97), 1)
   } finally { await output.close() }
   await assert.rejects(query(directory), (error: unknown) => error instanceof AuditQueryError && error.reason === 'limit')
+})
+
+test('audit pagination accepts more than 1000 segments without retaining their contents', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'lens-audit-segments-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  for (let index = 0; index < 1001; index += 1) {
+    await writeFile(join(directory, `empty-${String(index).padStart(4, '0')}.zlog`), LOG_MAGIC)
+  }
+  const audit = await AuditLog.create(directory)
+  await audit.append(scopedEvent(1))
+  await audit.append(scopedEvent(2))
+  await audit.close()
+  const first = await query(directory, 1)
+  assert.deepEqual(first.events_json.map(line => (JSON.parse(line) as { index: number }).index), [1])
+  const second = await query(directory, 1, first.next_cursor)
+  assert.deepEqual(second.events_json.map(line => (JSON.parse(line) as { index: number }).index), [2])
+  assert.equal(second.next_cursor, '')
+})
+
+test('audit streams over 32 MiB of valid history and does not skip a record when its page is full', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'lens-audit-stream-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const audit = await AuditLog.create(directory)
+  // A record outside this caller's scope may exceed the return-page budget and span physical blocks.
+  await audit.append({ ...scopedEvent(-1), claimed_client_id: 'other', text: '文'.repeat(Math.ceil(MAX_BLOCK_BYTES / 3)) })
+  const text = 'a'.repeat(512 * 1024)
+  for (let index = 0; index < 64; index += 1) await audit.append({ ...scopedEvent(index), text })
+  await audit.append(scopedEvent(64))
+  await audit.close()
+  const first = await query(directory, 100)
+  assert.deepEqual(first.events_json.map(line => (JSON.parse(line) as { index: number }).index), [0])
+  const second = await query(directory, 100, first.next_cursor)
+  assert.deepEqual(second.events_json.map(line => (JSON.parse(line) as { index: number }).index), [1])
+  assert.ok(second.next_cursor)
 })
 
 test('audit refuses legacy segments instead of hiding them', async t => {

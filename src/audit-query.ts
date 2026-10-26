@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { readdir, open, lstat } from 'node:fs/promises'
 import { join } from 'node:path'
-import { CompressedLogError, readCompressedLog } from './compressed-log.js'
+import { CompressedLogError, readCompressedLogLines } from './compressed-log.js'
 
 export class AuditQueryError extends Error {
   constructor(readonly reason: 'invalid_cursor' | 'stale_cursor' | 'integrity' | 'limit' | 'unavailable') {
@@ -25,9 +25,7 @@ export async function queryAudit(directory: string, clientId: string, projectId:
     const names = entries.filter(name => name.endsWith('.zlog'))
       .map(name => ({ name, segmentName: name.replace(/\.active\.zlog$/u, '.zlog') }))
       .sort((left, right) => left.segmentName < right.segmentName ? -1 : left.segmentName > right.segmentName ? 1 : 0)
-    if (names.length > 1000) throw new AuditQueryError('limit')
     const items: string[] = []
-    let scannedBytes = 0
     let returnedBytes = 0
     let lastKey = ''
     let hasMore = false
@@ -42,49 +40,45 @@ export async function queryAudit(directory: string, clientId: string, projectId:
         active = false
         return openAuditFile(join(directory, segmentName))
       })
-      let bytes: Buffer
       try {
-        const decoded = await readCompressedLog(file, 32 * 1024 * 1024 - scannedBytes)
-        bytes = decoded.bytes
-        scannedBytes += bytes.length
-        if (decoded.incompleteTail && !active) throw new AuditQueryError('integrity')
-        incompleteTail ||= decoded.incompleteTail
+        let previous: string | null = null
+        let sequence = 0
+        let segment: string | undefined
+        const lines = readCompressedLogLines(file, 32 * 1024 * 1024)
+        for (;;) {
+          const next = await lines.next()
+          if (next.done) {
+            if (next.value && !active) throw new AuditQueryError('integrity')
+            incompleteTail ||= next.value
+            break
+          }
+          const line = next.value
+          let event: Record<string, unknown>
+          try {
+            const parsed: unknown = JSON.parse(line)
+            if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid event')
+            event = parsed as Record<string, unknown>
+          } catch { throw new AuditQueryError('integrity') }
+          const { hash, ...record } = event
+          if (sequence === 0 && typeof record.segment_id === 'string') segment = record.segment_id
+          if (segment === undefined || record.segment_id !== segment || record.sequence !== sequence + 1 || record.previous_hash !== previous || hash !== createHash('sha256').update(JSON.stringify(record)).digest('hex')) {
+            throw new AuditQueryError('integrity')
+          }
+          previous = hash
+          sequence += 1
+          const key = `${segmentName}:${String(sequence).padStart(16, '0')}`
+          const context = record.client_reported_context as Record<string, unknown> | null
+          if (record.claimed_client_id !== clientId || context?.project_id !== projectId || context.task_id !== taskId) continue
+          if (key === after) cursorFound = true
+          if (key <= after) continue
+          if (items.length < limit && returnedBytes + Buffer.byteLength(line) <= 1024 * 1024 && !hasMore) {
+            items.push(line); returnedBytes += Buffer.byteLength(line); lastKey = key
+          } else {
+            if (items.length === 0) throw new AuditQueryError('limit')
+            hasMore = true
+          }
+        }
       } finally { await file.close() }
-      const lastNewline = bytes.lastIndexOf(10)
-      if (lastNewline !== bytes.length - 1) {
-        if (!active) throw new AuditQueryError('integrity')
-        incompleteTail = true
-      }
-      const lines = lastNewline < 0 ? [] : bytes.subarray(0, lastNewline).toString('utf8').split('\n')
-      let previous: string | null = null
-      let sequence = 0
-      let segment: string | undefined
-      for (const line of lines) {
-        let event: Record<string, unknown>
-        try {
-          const parsed: unknown = JSON.parse(line)
-          if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid event')
-          event = parsed as Record<string, unknown>
-        } catch { throw new AuditQueryError('integrity') }
-        const { hash, ...record } = event
-        if (sequence === 0 && typeof record.segment_id === 'string') segment = record.segment_id
-        if (segment === undefined || record.segment_id !== segment || record.sequence !== sequence + 1 || record.previous_hash !== previous || hash !== createHash('sha256').update(JSON.stringify(record)).digest('hex')) {
-          throw new AuditQueryError('integrity')
-        }
-        previous = hash
-        sequence += 1
-        const key = `${segmentName}:${String(sequence).padStart(16, '0')}`
-        const context = record.client_reported_context as Record<string, unknown> | null
-        if (record.claimed_client_id !== clientId || context?.project_id !== projectId || context.task_id !== taskId) continue
-        if (key === after) cursorFound = true
-        if (key <= after) continue
-        if (items.length < limit && returnedBytes + Buffer.byteLength(line) <= 1024 * 1024 && !hasMore) {
-          items.push(line); returnedBytes += Buffer.byteLength(line); lastKey = key
-        } else {
-          if (items.length === 0) throw new AuditQueryError('limit')
-          hasMore = true
-        }
-      }
     }
     if (!cursorFound) throw new AuditQueryError('stale_cursor')
     return { events_json: items,

@@ -75,6 +75,33 @@ export async function readCompressedLog(file: FileHandle, maxDecodedBytes: numbe
   }
 }
 
+/** Keep only one bounded logical record while validating arbitrarily many physical blocks. */
+export async function* readCompressedLogLines(file: FileHandle, maxLineBytes: number): AsyncGenerator<string, boolean> {
+  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+  const pending: Buffer[] = []
+  let pendingBytes = 0
+  const stream = blocks(file)
+  for (;;) {
+    const next = await stream.next()
+    if (next.done) return next.value || pendingBytes > 0
+    const bytes = next.value
+    for (let offset = 0; offset < bytes.length;) {
+      const newline = bytes.indexOf(10, offset)
+      const part = bytes.subarray(offset, newline < 0 ? bytes.length : newline)
+      pendingBytes += part.length
+      if (pendingBytes + (newline < 0 ? 0 : 1) > maxLineBytes) throw new CompressedLogError('limit')
+      if (newline < 0) { pending.push(part); break }
+      let line: string
+      try { line = decoder.decode(pending.length === 0 ? part : Buffer.concat([...pending, part], pendingBytes)) }
+      catch { throw new CompressedLogError('integrity') }
+      pending.length = 0
+      pendingBytes = 0
+      yield line
+      offset = newline + 1
+    }
+  }
+}
+
 /** Cooling changes physical encoding, with publication delegated to the writer's serialization. */
 export function coolCompressedLog(path: string, current: () => boolean, publish?: (replacement: Replacement) => Promise<boolean>): Promise<boolean> {
   return rewriteStorageFile(path, current, async (input, output) => {
