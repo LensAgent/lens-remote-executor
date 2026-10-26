@@ -3,7 +3,6 @@ export const STORAGE_IDLE_MS = 30 * 60 * 1000
 interface Entry {
   activity: number
   generation: number
-  processed: boolean
   readonly cool: (current: () => boolean) => Promise<boolean>
 }
 
@@ -23,15 +22,16 @@ export class IdleMaintenance {
 
   track(key: string, cool: Entry['cool']): void {
     if (this.#closed) return
-    this.#entries.set(key, { activity: this.#now(), generation: 0, processed: false, cool })
+    this.#entries.set(key, { activity: this.#now(), generation: 0, cool })
   }
 
-  touch(key: string, wroteHotData = false): void {
+  get pendingCount(): number { return this.#entries.size }
+
+  touch(key: string): void {
     const entry = this.#entries.get(key)
     if (entry === undefined) return
     entry.activity = this.#now()
     entry.generation += 1
-    if (wroteHotData) entry.processed = false
   }
 
   start(onError: (error: unknown) => void, intervalMs = 60_000): void {
@@ -50,11 +50,11 @@ export class IdleMaintenance {
     const errors: unknown[] = []
     for (const [key, entry] of this.#entries) {
       if (this.#closed) break
-      if (entry.processed || this.#now() - entry.activity < this.#idleMs) continue
+      if (this.#now() - entry.activity < this.#idleMs) continue
       const generation = entry.generation
       const current = () => !this.#closed && this.#entries.get(key) === entry
         && entry.generation === generation && this.#now() - entry.activity >= this.#idleMs
-      try { if (await entry.cool(current) && current()) entry.processed = true }
+      try { if (await entry.cool(current) && current()) this.#entries.delete(key) }
       catch (error) { errors.push(error) }
     }
     if (errors.length > 0) throw new AggregateError(errors, `Storage maintenance failed for ${errors.length} file(s).`)

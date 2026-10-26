@@ -224,6 +224,34 @@ test('maintenance bounds concurrency and coalesces overlapping ticks', async t =
   await maintenance.runDue()
   assert.equal(maximum, 1)
   assert.equal(count, 2)
+  assert.equal(maintenance.pendingCount, 0)
+})
+
+test('completed evidence and audit work leaves the queue and later audit writes re-enqueue it', async t => {
+  const { directory, clock, maintenance, onCleanup } = await fixture(t)
+  const store = new EvidenceStore(join(directory, 'evidence'), maintenance)
+  const receipt = await store.capture(Buffer.alloc(4096, 97), range)
+  const audit = await AuditLog.create(join(directory, 'audit'), maintenance)
+  onCleanup(() => audit.close())
+  await audit.append(event(1))
+  assert.equal(maintenance.pendingCount, 3)
+  clock.now = 30
+  await maintenance.runDue()
+  assert.equal(maintenance.pendingCount, 0)
+  await store.read(receipt.evidence_id)
+  await query(join(directory, 'audit'), maintenance)
+  assert.equal(maintenance.pendingCount, 0)
+  await audit.append(event(2))
+  assert.equal(maintenance.pendingCount, 1)
+  clock.now = 60
+  await maintenance.runDue()
+  assert.equal(maintenance.pendingCount, 0)
+  assert.equal((await query(join(directory, 'audit'), maintenance)).events_json.length, 2)
+  await new EvidenceStore(store.directory, maintenance).initialize()
+  assert.equal(maintenance.pendingCount, 2)
+  clock.now = 90
+  await maintenance.runDue()
+  assert.equal(maintenance.pendingCount, 0, 'already cold objects are retired after restart too')
 })
 
 test('a damaged file cannot starve other maintenance candidates', async t => {

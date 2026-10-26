@@ -134,7 +134,6 @@ export class FileHistory {
   readonly #locks = new Map<string, Promise<void>>()
   readonly #inflight = new Map<string, Promise<unknown>>()
   readonly #paths = new Map<string, Promise<void>>()
-  readonly #tracked = new Set<string>()
 
   constructor(readonly stateRoot: string, readonly maintenance?: IdleMaintenance) {}
 
@@ -145,7 +144,7 @@ export class FileHistory {
     try { entries = await readdir(resolve(this.stateRoot, 'workspaces'), { withFileTypes: true }) }
     catch (error) { if (missing(error)) return; throw error }
     for (const entry of entries) {
-      if (entry.isDirectory() && !entry.isSymbolicLink() && validWorkspace(entry.name) && await exists(this.#gitDir(entry.name))) this.#touchWorkspace(entry.name)
+      if (entry.isDirectory() && !entry.isSymbolicLink() && validWorkspace(entry.name) && await exists(this.#gitDir(entry.name))) this.#touchWorkspace(entry.name, true)
     }
   }
 
@@ -591,8 +590,7 @@ export class FileHistory {
     const maintenance = this.maintenance
     if (maintenance === undefined) return
     const key = this.#gitDir(workspaceId)
-    if (!this.#tracked.has(key)) {
-      this.#tracked.add(key)
+    if (wrote) {
       maintenance.track(key, current => this.#withLock(workspaceId, async () => {
         // Recheck after waiting for a writer: work queued since the idle check
         // invalidates this pass. Once GC starts, retain the mutex until it ends.
@@ -604,7 +602,7 @@ export class FileHistory {
         return true
       }, true))
     }
-    maintenance.touch(key, wrote)
+    maintenance.touch(key)
   }
 
   // Serializes everything that mutates one Workspace's history: sequence allocation, record writes,

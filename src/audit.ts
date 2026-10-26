@@ -21,7 +21,7 @@ export class AuditLog {
     this.#handle = handle
     this.#path = path
     this.#activityKey = path.replace(/\.active\.zlog$/u, '.zlog')
-    maintenance?.track(this.#activityKey, current => coolCompressedLog(this.path, current, replacement => this.#publish(replacement)))
+    this.#track()
   }
 
   get path(): string { return this.#path }
@@ -57,7 +57,7 @@ export class AuditLog {
 
   append(event: Readonly<Record<string, unknown>>): Promise<void> {
     if (this.#closed) return Promise.reject(new Error('Audit storage is closed.'))
-    this.maintenance?.touch(this.#activityKey, true)
+    this.#track()
     const operation = this.#tail.then(async () => {
       if (this.#failure !== undefined) throw new Error('Audit storage is unavailable.')
       const record = {
@@ -84,6 +84,11 @@ export class AuditLog {
     const sealed = this.path.replace(/\.active\.zlog$/u, '.zlog')
     await rename(this.path, sealed)
     this.#path = sealed
+    this.#track()
+  }
+
+  #track(): void {
+    this.maintenance?.track(this.#activityKey, current => coolCompressedLog(this.path, current, replacement => this.#publish(replacement)))
   }
 
   #publish(replacement: Replacement): Promise<boolean> {
