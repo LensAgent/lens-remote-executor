@@ -343,7 +343,7 @@ server.addService(loaded.lens.executor.v1.Executor.service, {
     const max = range(request.max_chars, 60000, 100, 200000)
     if (end < start || end - start >= 20) throw new Error('Read 1 to 20 pages per request using start_page/end_page.')
     const bytes = await files.pdfBytes(strings(request.workspace_paths), string(request.path), request.full_access === true, signal)
-    return { ...await extractPdf(bytes, start, end, max, signal) }
+    return { ...await extractPdf(bytes, start, end, max, signal, request.extract_tables === true) }
   }),
   readFile: unary(async (request, signal) => ({
     ...await files.read(strings(request.workspace_paths), string(request.path), request.full_access === true, range(request.max_bytes, 65536, 4, 262144), {

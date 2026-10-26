@@ -94,11 +94,24 @@ message ReadPdfRequest {
   int32 start_page = 4; // 1-based, default 1.
   int32 end_page = 5; // Inclusive; default start + 9, maximum 20 pages per request.
   int32 max_chars = 6; // Default 60000, maximum 200000 UTF-16 code units.
+  bool extract_tables = 7; // Opt-in heuristic alignment, no OCR or merged-cell recovery.
 }
 message PdfPage {
   int32 page = 1;
   string text = 2;
   repeated string warnings = 3;
+  repeated PdfTable tables = 4;
+}
+message PdfTableRow {
+  repeated string cells = 1;
+}
+message PdfTable {
+  repeated PdfTableRow rows = 1;
+  double x = 2; // Unrotated PDF user space, bottom-left origin; not screen pixels.
+  double y = 3;
+  double width = 4;
+  double height = 5;
+  repeated string warnings = 6;
 }
 message ReadPdfResponse {
   string file_hash = 1;

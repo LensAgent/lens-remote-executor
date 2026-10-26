@@ -2,11 +2,12 @@ import { Worker } from 'node:worker_threads'
 import { createHash } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import type { PdfTable } from './pdf-tables.js'
 
 export interface PdfResult {
   readonly file_hash: string
   readonly page_count: number
-  readonly pages: readonly { page: number; text: string; warnings: readonly string[] }[]
+  readonly pages: readonly { page: number; text: string; warnings: readonly string[]; tables: readonly PdfTable[] }[]
   readonly truncated: boolean
   readonly next_page: number
 }
@@ -17,6 +18,7 @@ const parser = `
 (async () => {
   const { parentPort, workerData } = await import('node:worker_threads');
   const { getDocument } = await import(workerData.module);
+  const { pdfTables } = await import(workerData.tablesModule);
   const task = getDocument({ data: new Uint8Array(workerData.bytes), isEvalSupported: false, useSystemFonts: false, disableFontFace: true, stopAtErrors: true, cMapUrl: workerData.cmaps, cMapPacked: true, standardFontDataUrl: workerData.fonts });
   try {
     const pdf = await task.promise;
@@ -49,8 +51,19 @@ const parser = `
         length += text.length;
       }
       const text = parts.join('').trim();
-      pages.push({ page: number, text, warnings: [...(!hasText ? ['NO_EXTRACTABLE_TEXT_POSSIBLE_OCR_REQUIRED'] : []), ...(cut ? ['PAGE_TEXT_TRUNCATED'] : [])] });
+      let tables = [];
+      const warnings = [...(!hasText ? ['NO_EXTRACTABLE_TEXT_POSSIBLE_OCR_REQUIRED'] : []), ...(cut ? ['PAGE_TEXT_TRUNCATED'] : [])];
+      if (workerData.tables) {
+        if (cut || content.items.length > 20000) warnings.push('TABLE_EXTRACTION_SKIPPED_RESOURCE_LIMIT');
+        else {
+          tables = pdfTables(content.items.filter(item => 'str' in item));
+          if (JSON.stringify(tables).length > remaining - text.length) { tables = []; warnings.push('TABLE_EXTRACTION_SKIPPED_OUTPUT_LIMIT'); }
+          if (!tables.length) warnings.push('NO_TABLE_DETECTED_NOT_PROOF_OF_ABSENCE');
+        }
+      }
+      pages.push({ page: number, text, warnings, tables });
       remaining -= text.length;
+      if (tables.length) remaining -= JSON.stringify(tables).length;
       page.cleanup();
       if (cut || remaining <= 0) { next = cut ? number : number < pdf.numPages ? number + 1 : 0; truncated = cut || next !== 0; break; }
     }
@@ -61,14 +74,15 @@ const parser = `
 
 let activeParsers = 0
 
-export async function extractPdf(bytes: Uint8Array, startPage: number, endPage: number, maxChars: number, signal: AbortSignal): Promise<PdfResult> {
+export async function extractPdf(bytes: Uint8Array, startPage: number, endPage: number, maxChars: number, signal: AbortSignal, tables = false): Promise<PdfResult> {
   signal.throwIfAborted()
   if (!Number.isSafeInteger(startPage) || startPage < 1 || !Number.isSafeInteger(endPage) || endPage < startPage || endPage - startPage >= 20) throw new Error('Read 1 to 20 pages per request using positive start_page/end_page.')
   if (!Number.isSafeInteger(maxChars) || maxChars < 100 || maxChars > 200000) throw new Error('max_chars must be between 100 and 200000.')
   if (activeParsers >= 2) throw new Error('PDF parser is busy; retry after the current requests finish.')
   const module = import.meta.resolve('pdfjs-dist/legacy/build/pdf.mjs')
   const assets = dirname(dirname(dirname(fileURLToPath(module))))
-  const worker = new Worker(parser, { eval: true, workerData: { module, bytes, start: startPage, end: endPage, max: maxChars, cmaps: join(assets, 'cmaps').replaceAll('\\', '/') + '/', fonts: join(assets, 'standard_fonts').replaceAll('\\', '/') + '/' }, resourceLimits: { maxOldGenerationSizeMb: 256 } })
+  const tablesModule = new URL(import.meta.url.endsWith('.ts') ? './pdf-tables.ts' : './pdf-tables.js', import.meta.url).href
+  const worker = new Worker(parser, { eval: true, workerData: { module, bytes, tables, tablesModule, start: startPage, end: endPage, max: maxChars, cmaps: join(assets, 'cmaps').replaceAll('\\', '/') + '/', fonts: join(assets, 'standard_fonts').replaceAll('\\', '/') + '/' }, resourceLimits: { maxOldGenerationSizeMb: 256 } })
   activeParsers += 1
   return new Promise<PdfResult>((resolve, reject) => {
     let settled = false
