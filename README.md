@@ -94,7 +94,7 @@ Audit/evidence/history/pairing/policy directories must be outside `EXECUTOR_ALLO
 Do not put Core identity or credential files inside shared directories. Non-loopback deployment requires Executor TLS and trusted TLS configuration on Core.
 Secure policy, pairing and credential files with OS permissions; possession of a copied service credential plus its declared identity permits impersonation.
 This is not employee authentication or an OS sandbox: a shared-server administrator can bypass it, concurrent malicious filesystem replacement is not prevented,
-and revocation cannot recall content already returned to a Core or model. Core and Executor must both use protocol 11.
+and revocation cannot recall content already returned to a Core or model. Core and Executor must both use protocol 13.
 
 ### Pair v2 and execution grants
 
@@ -122,7 +122,7 @@ Shutdown  -> { status: "stopping", ... }，随后进程退出
 
 `Shutdown` 只接受 loopback 调用方，其余返回 `PERMISSION_DENIED`：监听地址可能在 LAN 上，而该 RPC 不受 pair 文件保护，未加限制就等于一个任何人可触发的远程停止。`SIGINT`/`SIGTERM` 仍然可用于交互式终端，但不是对外声明的停止机制。
 
-`software_version` 和 `protocols` 的唯一来源是 `package.json`（顶层 `version` 与 `lens` 段），因此管理程序在进程未运行时也能读到同样的值。`core-executor-rpc` 当前为 `11`，必须与 `lens-core` 声明的整数严格相等；Core 和 Executor 需要同时更新到匹配的协议版本。
+`software_version` 和 `protocols` 的唯一来源是 `package.json`（顶层 `version` 与 `lens` 段），因此管理程序在进程未运行时也能读到同样的值。`core-executor-rpc` 当前为 `13`，同时包含 Pair/Grant 授权与 PDF 文本、表格提取，必须与 `lens-core` 声明的整数严格相等；Core 和 Executor 需要同时更新到匹配的协议版本。
 
 ## 许可证
 

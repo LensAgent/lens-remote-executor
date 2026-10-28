@@ -4,6 +4,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { DirectoryPolicy, DirectoryPolicyError, directoryOperationPermissions } from './directory-policy.js'
 import { spawn } from 'node:child_process'
 import { readFile, mkdir, realpath, chmod } from 'node:fs/promises'
+import { extractPdf } from './pdf.js'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as grpc from '@grpc/grpc-js'
@@ -185,6 +186,14 @@ server.addService(loaded.lens.executor.v1.Executor.service, {
     // after this tick lets the response leave first.
     setImmediate(() => { stopGracefully() })
     return { status: 'stopping', ...identitySummary() }
+  }),
+  readPdf: unary(async (request, signal) => {
+    const start = range(request.start_page, 1, 1, 2000)
+    const end = range(request.end_page, Math.min(2000, start + 9), 1, 2000)
+    const max = range(request.max_chars, 60000, 100, 200000)
+    if (end < start || end - start >= 20) throw new Error('Read 1 to 20 pages per request using start_page/end_page.')
+    const bytes = await files.pdfBytes(strings(request.workspace_paths), string(request.path), request.full_access === true, signal)
+    return { ...await extractPdf(bytes, start, end, max, signal, request.extract_tables === true) }
   }),
   readFile: unary(async (request, signal) => ({
     ...await files.read(strings(request.workspace_paths), string(request.path), request.full_access === true, range(request.max_bytes, 65536, 4, 262144), {
@@ -465,6 +474,12 @@ function unary(handler: (request: ObjectValue, signal: AbortSignal, clientId?: s
             scope: response.kind === 'directory' ? 'directory_listing' : 'returned_text',
             offset: Number(response.offset), next_offset: Number(response.next_offset),
             source_size_bytes: Number(response.size_bytes), complete: response.eof === true && response.offset === 0
+          })
+        } else if (call.getPath().endsWith('/ReadPdf')) {
+          const bytes = Buffer.from(JSON.stringify({ file_hash: response.file_hash, pages: response.pages }), 'utf8')
+          receipt = await evidence.capture(bytes, {
+            scope: 'returned_text', offset: 0, next_offset: bytes.length,
+            source_size_bytes: bytes.length, complete: false
           })
         } else if (call.getPath().endsWith('/ViewImage')) {
           const bytes = Buffer.from(text(response.data), 'base64')
