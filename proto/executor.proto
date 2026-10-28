@@ -3,6 +3,12 @@ syntax = "proto3";
 package lens.executor.v1;
 
 service Executor {
+  rpc PairStart(PairStartRequest) returns (PairStartResponse);
+  rpc PairConfirm(PairConfirmRequest) returns (PairStatusResponse);
+  rpc PairStatus(PairStatusRequest) returns (PairStatusResponse);
+  rpc InstallGrant(InstallGrantRequest) returns (ExecutionGrantResponse);
+  rpc RenewGrant(RenewGrantRequest) returns (ExecutionGrantResponse);
+  rpc RevokeScope(RevokeScopeRequest) returns (RevokeScopeResponse);
   rpc QueryTaskAudit(QueryTaskAuditRequest) returns (QueryTaskAuditResponse);
   rpc Health(HealthRequest) returns (HealthResponse);
   rpc Identity(IdentityRequest) returns (IdentityResponse);
@@ -23,6 +29,37 @@ service Executor {
   rpc OpenInFileManager(OpenInFileManagerRequest) returns (OpenInFileManagerResponse);
   rpc ChooseWorkspaceFolder(ChooseWorkspaceFolderRequest) returns (ChooseWorkspaceFolderResponse);
 }
+
+message PairStartRequest {}
+message PairStartResponse { string request_id = 1; string credential = 2; int64 expires_at_ms = 3; }
+message PairConfirmRequest { string request_id = 1; }
+message PairStatusRequest {}
+message PairStatusResponse { string client_id = 1; string status = 2; int64 auth_epoch = 3; int64 policy_revision = 4; }
+
+// Authenticated Core installs a bounded run authority. Business RPCs reference it in x-lens-grant-id.
+message InstallGrantRequest {
+  string scope_id = 1;
+  int64 scope_epoch = 2;
+  string run_id = 3;
+  string project_id = 4;
+  string workspace_id = 5;
+  repeated string workspace_paths = 6;
+  repeated string allowed_actions = 7;
+  bool full_access = 8;
+  int64 expires_at_ms = 9;
+  string executor_boot_id = 10;
+  string core_boot_id = 11;
+  string task_id = 12;
+  string agent_id = 13;
+  // Trusted Core adds local control resources only when both components share a filesystem.
+  // These restrictions only narrow access; Executor's own protected resources always remain.
+  repeated string protected_paths = 14;
+  repeated string protected_directories = 15;
+}
+message RenewGrantRequest { string grant_id = 1; int64 scope_epoch = 2; int64 expires_at_ms = 3; }
+message ExecutionGrantResponse { string grant_id = 1; string executor_boot_id = 2; int64 expires_at_ms = 3; }
+message RevokeScopeRequest { string scope_id = 1; int64 scope_epoch = 2; }
+message RevokeScopeResponse { string executor_boot_id = 1; int64 scope_epoch = 2; int32 cancelled_operations = 3; }
 
 message HealthRequest {}
 message HealthResponse {
@@ -54,6 +91,7 @@ message IdentityResponse {
   // SHA-256 of the loaded UTF-8 protocol source, normalizing CRLF to LF.
   // Optional for older builds; absence does not establish protocol-file equality.
   map<string, string> protocol_digests = 6;
+  string executor_boot_id = 7;
 }
 
 // Graceful stop as a component control path rather than an OS signal. Served without client

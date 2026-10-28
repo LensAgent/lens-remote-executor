@@ -292,8 +292,8 @@ export class FileHistory {
   // Drops the history for the given Calls. Deleting the ref is what makes the recorded objects
   // unreachable. Physical reclamation runs through the process's idle maintenance
   // queue, not in the RPC. Core alone decides which Calls stop being revertable.
-  delete(workspaceId: string, callIds: readonly string[]): Promise<{ readonly deleted: number; readonly missing: number }> {
-    return this.#withLock(workspaceId, () => this.#delete(workspaceId, callIds))
+  delete(workspaceId: string, callIds: readonly string[], authorize: () => void = () => undefined): Promise<{ readonly deleted: number; readonly missing: number }> {
+    return this.#withLock(workspaceId, () => { authorize(); return this.#delete(workspaceId, callIds, authorize) })
   }
 
   async #prepare(workspaceId: string, callId: string, changes: readonly PendingChange[], request: { readonly digest: string; readonly reply: ReplyValue } | null): Promise<ChangeRecord> {
@@ -421,7 +421,8 @@ export class FileHistory {
     callIds: readonly string[],
     revertCallId: string,
     force: boolean,
-    validate: (absolutePath: string) => Promise<string>
+    validate: (absolutePath: string) => Promise<string>,
+    authorize: () => void = () => undefined
   ): Promise<RevertOutcome> {
     // Which files a revert writes is only known after reading its records, and reads need no lock, so
     // the lock set is computed first and every affected file is locked before the Workspace lock is
@@ -437,7 +438,7 @@ export class FileHistory {
       }
     }
     const ordered = [...keys].sort()
-    return this.#withPaths(ordered, 0, () => this.#withLock(workspaceId, () => this.#revert(workspaceId, callIds, revertCallId, force, validate, keys)))
+    return this.#withPaths(ordered, 0, () => this.#withLock(workspaceId, () => { authorize(); return this.#revert(workspaceId, callIds, revertCallId, force, validate, keys, authorize) }))
   }
 
   #withPaths<T>(keys: readonly string[], index: number, action: () => Promise<T>): Promise<T> {
@@ -508,7 +509,8 @@ export class FileHistory {
     revertCallId: string,
     force: boolean,
     validate: (absolutePath: string) => Promise<string>,
-    locked: ReadonlySet<string>
+    locked: ReadonlySet<string>,
+    authorize: () => void
   ): Promise<RevertOutcome> {
     // No store for this Workspace at all: say so rather than reporting every Call as individually
     // absent, which reads like the Calls were pruned instead of the store being missing.
@@ -542,8 +544,9 @@ export class FileHistory {
     const record = await this.#prepare(workspaceId, revertCallId, changes, null)
     try {
       for (const change of changes) {
+        authorize()
         if (change.after === null) await remove(change.absolutePath)
-        else await writeAtomic(change.absolutePath, change.after)
+        else await writeAtomic(change.absolutePath, change.after, false, authorize)
       }
     } catch (error) {
       // A later file may fail after earlier files were restored. Judge the bytes
@@ -563,7 +566,7 @@ export class FileHistory {
     }
   }
 
-  async #delete(workspaceId: string, callIds: readonly string[]): Promise<{ readonly deleted: number; readonly missing: number }> {
+  async #delete(workspaceId: string, callIds: readonly string[], authorize: () => void): Promise<{ readonly deleted: number; readonly missing: number }> {
     for (const callId of callIds) {
       if (!valid(callId)) throw new RequestError('Call id is invalid.')
     }
@@ -582,6 +585,7 @@ export class FileHistory {
     const staging = (await git(repository.gitDir, ['for-each-ref', '--format=%(refname)', 'refs/lens/staging/'])).toString('utf8')
       .split('\n').filter((line) => line.length > 0)
     const commands = [...removable.map((callId) => `delete ${reference(callId)}\n`), ...staging.map((ref) => `delete ${ref}\n`)].join('')
+    authorize()
     await git(repository.gitDir, ['update-ref', '--stdin'], Buffer.from(commands, 'utf8'))
     return { deleted: removable.length, missing: callIds.length - removable.length }
   }

@@ -3,17 +3,18 @@ import { createHash, randomUUID } from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { DirectoryPolicy, DirectoryPolicyError, directoryOperationPermissions } from './directory-policy.js'
 import { spawn } from 'node:child_process'
-import { readFile, rename, writeFile, mkdir, realpath, chmod } from 'node:fs/promises'
-import { basename, dirname, resolve } from 'node:path'
+import { readFile, mkdir, realpath, chmod } from 'node:fs/promises'
+import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { watch, type FSWatcher } from 'node:fs'
 import * as grpc from '@grpc/grpc-js'
 import * as protoLoader from '@grpc/proto-loader'
 import { componentIdentity } from './identity.js'
 import { AuditLog } from './audit.js'
 import { queryAudit, AuditQueryError } from './audit-query.js'
-import { loopbackPeer, qualifiesForAutoApproval } from './access-policy.js'
-import { WorkspaceFiles, ResourceBoundaryError, writeAtomic, type PlannedChange } from './filesystem.js'
+import { loopbackPeer } from './access-policy.js'
+import { ExecutorAccess, claimedClient, metadataText, type ClaimedClient, type PairRecord } from './authorization.js'
+import { ExecutionGrants, type ExecutionGrant } from './execution-grants.js'
+import { WorkspaceFiles, ResourceBoundaryError, writeAtomic, resolveProtectedResources, type PlannedChange } from './filesystem.js'
 import { EvidenceStore } from './evidence.js'
 import { IdleMaintenance } from './idle-maintenance.js'
 import { BusinessPolicyError, enforceBusinessPolicy, pathsOverlap } from './business-policy.js'
@@ -33,193 +34,6 @@ import { drainServer } from './shutdown.js'
 type ObjectValue = Readonly<Record<string, unknown>>
 type UnaryCall = grpc.ServerUnaryCall<ObjectValue, ObjectValue>
 type Callback = grpc.sendUnaryData<ObjectValue>
-
-interface PairRecord {
-  client_id: string
-  client_kind: 'native' | 'browser'
-  mac: string | null
-  hardware_id: string | null
-  browser_fingerprint: string | null
-  isVerified: boolean
-  label: string | null
-  first_seen_at: string
-  last_seen_at: string
-}
-
-/** What a caller claims to be, derived from its metadata alone and therefore not yet trusted. */
-interface ClaimedClient {
-  readonly clientId: string
-  readonly kind: 'native' | 'browser'
-  readonly mac: string | null
-  readonly hardwareId: string | null
-  readonly browserFingerprint: string | null
-}
-
-/**
- * Who may call the Executor.
- *
- * A caller on this machine that identifies itself as a native component is approved on first contact and
- * recorded as approved. The reasoning is about what the pair file can actually defend: a local process running
- * as this user could execute the same commands directly, so refusing it protects nothing, while the cases that
- * do matter -- a caller from another machine, and a browser -- still require a person to approve them.
- *
- * `native` is required as well as loopback because a web page can reach 127.0.0.1, and a browser fingerprint is
- * supplied by whatever is on the other end.
- *
- * An unknown caller that does not qualify is recorded unverified rather than merely refused. Without that there
- * was nothing for anyone to approve: the Executor never wrote this file, so its documented manual-approval path
- * could not be reached at all.
- *
- * A caller already recorded as unverified stays refused. Approval is a decision a person made, and revoking one
- * must not be undone by the next request.
- */
-class ExecutorAccess {
-  #records: Map<string, PairRecord>
-  #writeTail: Promise<unknown> = Promise.resolve()
-  #watcher: FSWatcher | undefined
-
-  private constructor(readonly path: string, records: readonly PairRecord[], readonly autoVerify: boolean) {
-    this.#records = new Map(records.map((entry) => [entry.client_id, entry]))
-  }
-
-  static async load(path: string): Promise<ExecutorAccess> {
-    // Kept working for anyone who set it, though local components no longer need it.
-    if (process.env.EXECUTOR_AUTO_VERIFY === 'true') return new ExecutorAccess(path, [], true)
-    const access = new ExecutorAccess(path, await readPairFile(path), false)
-    access.#watch()
-    return access
-  }
-
-  /** Reloads when the file changes, so approving a client in a manager takes effect without a restart. */
-  #watch(): void {
-    try {
-      this.#watcher = watch(dirname(this.path), (_event, filename) => {
-        if (filename !== null && filename !== basename(this.path)) return
-        this.#writeTail = this.#writeTail.then(async () => {
-          this.#records = new Map((await readPairFile(this.path)).map((entry) => [entry.client_id, entry]))
-        }).catch(() => undefined)
-      })
-      this.#watcher.unref()
-    } catch {
-      // Watching is a convenience; a platform that refuses it still works, it just needs a restart.
-    }
-  }
-
-  close(): void {
-    this.#watcher?.close()
-    this.#watcher = undefined
-  }
-
-  async authorize(metadata: grpc.Metadata, peer: string): Promise<void> {
-    if (this.autoVerify) return
-    const client = claimedClient(metadata)
-    if (client === null) throw serviceError('Executor client is not verified.', grpc.status.UNAUTHENTICATED)
-
-    const record = this.#records.get(client.clientId)
-    if (record !== undefined) {
-      if (record.isVerified) return
-      throw serviceError('Executor client is not verified.', grpc.status.UNAUTHENTICATED)
-    }
-
-    // First contact. `getPeer()` is the transport's own view of the connection and cannot be set by the caller,
-    // which is why the decision rests on it rather than on anything in the metadata.
-    const local = process.env.EXECUTOR_BUSINESS_MODE !== 'true' && process.env.EXECUTOR_DIRECTORY_POLICY_PATH === undefined && qualifiesForAutoApproval(client.kind, peer)
-    await this.#record(client, local)
-    if (local) return
-    throw serviceError('Executor client is not verified.', grpc.status.UNAUTHENTICATED)
-  }
-
-  /** Appends a client, verified or not, one write at a time. */
-  #record(client: ClaimedClient, verified: boolean): Promise<void> {
-    const write = this.#writeTail.then(async () => {
-      const records = [...await readPairFile(this.path)]
-      if (records.some((entry) => entry.client_id === client.clientId)) {
-        this.#records = new Map(records.map((entry) => [entry.client_id, entry]))
-        return
-      }
-      if (records.length >= 4096) throw serviceError('The pair file reached its client limit.', grpc.status.RESOURCE_EXHAUSTED)
-      const timestamp = new Date().toISOString()
-      records.push({
-        client_id: client.clientId,
-        client_kind: client.kind,
-        mac: client.mac,
-        hardware_id: client.hardwareId,
-        browser_fingerprint: client.browserFingerprint,
-        isVerified: verified,
-        // Says how it came to be approved, so a person reviewing the file can tell it apart from their own
-        // decision and withdraw it.
-        label: verified ? 'Approved automatically: local native client' : null,
-        first_seen_at: timestamp,
-        last_seen_at: timestamp
-      })
-      const source = `${JSON.stringify({ clients: records }, null, 2)}\n`
-      if (Buffer.byteLength(source) > 1_048_576) throw serviceError('The pair file reached its size limit.', grpc.status.RESOURCE_EXHAUSTED)
-      const temporary = `${this.path}.${process.pid}.${randomUUID()}.tmp`
-      await writeFile(temporary, source, 'utf8')
-      await rename(temporary, this.path)
-      this.#records = new Map(records.map((entry) => [entry.client_id, entry]))
-    })
-    this.#writeTail = write.catch(() => undefined)
-    return write
-  }
-}
-
-/** The client a caller claims to be, or null when it claims nothing recognisable. */
-function claimedClient(metadata: grpc.Metadata): ClaimedClient | null {
-  const kind = metadataText(metadata, 'x-lens-client-kind')
-  if (kind === 'native') {
-    const mac = normalizeMac(metadataText(metadata, 'x-lens-client-mac'))
-    const hardwareId = metadataText(metadata, 'x-lens-hardware-id')
-    return {
-      clientId: `sha256:${createHash('sha256').update(`lens-client-id-v1\nkind=native\nmac=${mac}\nhardware_id_b64=${base64(hardwareId)}`).digest('hex')}`,
-      kind: 'native',
-      mac: mac === '' ? null : mac,
-      hardwareId: hardwareId === '' ? null : hardwareId,
-      browserFingerprint: null
-    }
-  }
-  if (kind === 'browser') {
-    const fingerprint = metadataText(metadata, 'x-lens-browser-fingerprint')
-    return {
-      clientId: `sha256:${createHash('sha256').update(`lens-client-id-v1\nkind=browser\nbrowser_fingerprint_b64=${base64(fingerprint)}`).digest('hex')}`,
-      kind: 'browser',
-      mac: null,
-      hardwareId: null,
-      browserFingerprint: fingerprint === '' ? null : fingerprint
-    }
-  }
-  return null
-}
-
-/** Reads the pair file, treating a missing one as empty so a first run needs no setup. */
-async function readPairFile(path: string): Promise<readonly PairRecord[]> {
-  let source: string
-  try {
-    source = await readFile(path, 'utf8')
-  } catch (error) {
-    if ((error as { code?: string }).code === 'ENOENT') return []
-    throw error
-  }
-  const document = JSON.parse(source) as { clients?: readonly Partial<PairRecord>[] }
-  const clients = document.clients ?? []
-  const records: PairRecord[] = []
-  for (const entry of clients) {
-    const kind = entry.client_kind
-    if (typeof entry.client_id !== 'string' || (kind !== 'native' && kind !== 'browser')) continue
-    records.push({
-      client_id: entry.client_id,
-      client_kind: kind,
-      mac: typeof entry.mac === 'string' ? entry.mac : null,
-      hardware_id: typeof entry.hardware_id === 'string' ? entry.hardware_id : null,
-      browser_fingerprint: typeof entry.browser_fingerprint === 'string' ? entry.browser_fingerprint : null,
-      isVerified: entry.isVerified === true,
-      label: typeof entry.label === 'string' ? entry.label : null,
-      first_seen_at: typeof entry.first_seen_at === 'string' ? entry.first_seen_at : new Date().toISOString(),
-      last_seen_at: typeof entry.last_seen_at === 'string' ? entry.last_seen_at : new Date().toISOString()
-    })
-  }
-  return records
-}
 
 // executor owns executor.proto (executor/proto/executor.proto). core keeps its own copy at
 // core/proto/executor.proto since core and executor are independent, non-shared projects. If
@@ -266,7 +80,17 @@ if (businessMode || directoryPolicy) {
   }
 }
 const fileContext = new AsyncLocalStorage<WorkspaceFiles>()
-const defaultFiles = new WorkspaceFiles(allowedParent)
+const pairPath = resolve(process.env.EXECUTOR_PAIR_PATH ?? 'config/pair.json')
+const protectedResources = await resolveProtectedResources([
+  { path: pairPath, kind: 'file' },
+  { path: `${pairPath}.lock`, kind: 'directory' },
+  { path: `${pairPath}.lock.reaper`, kind: 'directory' },
+  { path: `${pairPath}.staging`, kind: 'directory' },
+  ...[process.env.EXECUTOR_STATE_DIR ?? 'executor-state', process.env.EXECUTOR_AUDIT_DIR ?? 'audit', process.env.EXECUTOR_EVIDENCE_DIR ?? 'evidence'].map(path => ({ path: resolve(path), kind: 'directory' as const })),
+  ...[policyPath, process.env.EXECUTOR_TLS_KEY_FILE, process.env.EXECUTOR_TLS_CERT_FILE, process.env.EXECUTOR_TLS_CA_FILE]
+    .filter((path): path is string => path !== undefined).map(path => ({ path: resolve(path), kind: 'file' as const }))
+])
+const defaultFiles = new WorkspaceFiles(allowedParent, undefined, [], [], () => undefined, protectedResources)
 const files = new Proxy(defaultFiles, {
   get(_target, property) {
     const scoped = fileContext.getStore() ?? defaultFiles
@@ -289,7 +113,21 @@ if (process.env.EXECUTOR_STATE_DIR === undefined) {
   // look like the history was lost.
   process.stdout.write(`lens-executor file history at ${stateDir} (set EXECUTOR_STATE_DIR to pin it; the default follows the working directory)\n`)
 }
-const access = await ExecutorAccess.load(resolve(process.env.EXECUTOR_PAIR_PATH ?? 'config/pair.json'))
+const access = await ExecutorAccess.load(pairPath)
+const authorizationContext = new AsyncLocalStorage<{ readonly grant: ExecutionGrant; readonly method: string }>()
+const grants = new ExecutionGrants(access, async (principal, roots, fullAccess, actions) => {
+  if (fullAccess && (directoryPolicy || localFolderConsent || businessMode)) throw serviceError('Full access is disabled by local policy.', grpc.status.PERMISSION_DENIED)
+  for (const action of actions) {
+    if (businessMode) enforceBusinessPolicy(action, { full_access: fullAccess })
+    if (directoryPolicy) directoryOperationPermissions(action, { full_access: fullAccess })
+  }
+  if (roots.length === 0) return []
+  const canonical = (await scopedFiles(principal).validateRoots(roots, false, actions.every(action => action === 'ValidateWorkspacePaths'))).paths
+  if (directoryPolicy) for (const action of actions) for (const root of canonical) scopedFiles(principal, action, { full_access: fullAccess }).checkPermissions(root)
+  return canonical
+})
+access.onRevoked = clientId => grants.revokeOwner(clientId)
+if (directoryPolicy) directoryPolicy.onChanged = () => grants.close()
 const auditDirectory = resolve(process.env.EXECUTOR_AUDIT_DIR ?? 'audit')
 const audit = await AuditLog.create(auditDirectory, maintenance)
 const evidence = new EvidenceStore(resolve(process.env.EXECUTOR_EVIDENCE_DIR ?? 'evidence'), maintenance)
@@ -308,8 +146,14 @@ const server = new grpc.Server({
   'grpc.max_send_message_length': maxMessageBytes
 })
 server.addService(loaded.lens.executor.v1.Executor.service, {
+  pairStart: control(call => access.start(call.metadata, call.getPeer())),
+  pairConfirm: asyncControl(call => access.confirm(call.metadata, string(call.request.request_id))),
+  pairStatus: control(call => access.status(call.metadata)),
+  installGrant: asyncControl(call => grants.install(access.authenticate(call.metadata), call.request)),
+  renewGrant: control(call => grants.renew(access.authenticate(call.metadata), call.request, metadataText(call.metadata, 'x-lens-core-boot-id'))),
+  revokeScope: control(call => grants.revoke(access.authenticate(call.metadata), string(call.request.scope_id), Number(call.request.scope_epoch))),
   queryTaskAudit: unary(async (request, _signal, clientId) => {
-    if (clientId === undefined || access.autoVerify) throw serviceError('Audit queries require a verified declared client.', grpc.status.PERMISSION_DENIED)
+    if (clientId === undefined) throw serviceError('Audit queries require an authenticated Core.', grpc.status.PERMISSION_DENIED)
     try {
       return await queryAudit(auditDirectory, clientId, string(request.project_id), string(request.task_id),
         range(request.limit, 100, 1, 500), optionalString(request.cursor) ?? '', path => maintenance.touch(path))
@@ -390,11 +234,11 @@ server.addService(loaded.lens.executor.v1.Executor.service, {
       files: outcome.files.map((entry) => ({ path: entry.path, action: entry.action }))
     }
   }),
-  deleteCallHistory: unary(async (request) => {
-    const result = await history.delete(string(request.workspace_id), strings(request.call_ids))
+  deleteCallHistory: unary(async (request, signal) => {
+    const result = await history.delete(string(request.workspace_id), strings(request.call_ids), () => { signal.throwIfAborted(); assertAuthorization() })
     return { deleted: result.deleted, missing: result.missing }
   }),
-  revertCall: unary(async (request) => {
+  revertCall: unary(async (request, signal) => {
     const roots = strings(request.workspace_paths)
     const fullAccess = request.full_access === true
     const outcome = await history.revert(
@@ -402,7 +246,8 @@ server.addService(loaded.lens.executor.v1.Executor.service, {
       strings(request.call_ids),
       string(request.call_id),
       request.force === true,
-      (path) => files.target(roots, path, fullAccess)
+      (path) => files.target(roots, path, fullAccess),
+      () => { signal.throwIfAborted(); assertAuthorization() }
     )
     return {
       calls: outcome.calls.map((entry) => ({ call_id: entry.callId, files: entry.files.map((file) => ({ path: file.path, action: file.action })) })),
@@ -477,6 +322,8 @@ function stopGracefully(): void {
   stopping = true
   // The pair-file watcher holds no work open, but closing it keeps the shutdown tidy and symmetrical.
   access.close()
+  directoryPolicy?.close()
+  grants.close()
   void drainServer(server, commandControllers, () => {
     process.stderr.write('EXECUTOR_SHUTDOWN_TIMEOUT: command cancellation requested; waiting for remaining operations to finish.\n')
   }).then(() => maintenance.close()).then(() => audit.close()).then(() => process.exit(0), () => process.exit(1))
@@ -502,6 +349,10 @@ function control(handler: (call: UnaryCall) => ObjectValue): (call: UnaryCall, c
   }
 }
 
+function asyncControl(handler: (call: UnaryCall) => Promise<ObjectValue>): (call: UnaryCall, callback: Callback) => void {
+  return (call, callback) => { void handler(call).then(response => callback(null, response), (error: unknown) => callback(asServiceError(error), null)) }
+}
+
 function identitySummary(): ObjectValue {
   const identity = componentIdentity()
   return {
@@ -509,7 +360,8 @@ function identitySummary(): ObjectValue {
     software_version: identity.softwareVersion,
     protocols: { ...identity.protocols },
     protocol_digests: { ...identity.protocolDigests },
-    pid: process.pid
+    pid: process.pid,
+    executor_boot_id: grants.bootId
   }
 }
 
@@ -520,6 +372,18 @@ function requireLoopbackPeer(peer: string): void {
 function requireAcceptingWork(): void {
   // Authorization and audit awaits may outlive the start of shutdown.
   if (stopping) throw serviceError('Executor is stopping.', grpc.status.UNAVAILABLE)
+}
+
+function assertAuthorization(): void {
+  const context = authorizationContext.getStore()
+  if (context) grants.assert(context.grant, context.method)
+}
+
+function scopedFiles(principal: PairRecord, method?: string, request: ObjectValue = {}): WorkspaceFiles {
+  const directories = directoryPolicy?.authorize(principal.client_id)
+  const permissions = directories === undefined || method === undefined ? [] : directoryOperationPermissions(method, request)
+  return new WorkspaceFiles(allowedParent, directories, permissions, localFolderConsent ? localGrants[principal.client_id] ?? [] : [], assertAuthorization,
+    [...protectedResources, ...(authorizationContext.getStore()?.grant.protectedResources ?? [])])
 }
 
 
@@ -538,7 +402,7 @@ function unary(handler: (request: ObjectValue, signal: AbortSignal, clientId?: s
       }))
       const base = {
         operation_id: operationId, rpc: call.getPath(), client_reported_context: context,
-        claimed_client_id: claimed?.clientId ?? null, identity_assurance: directoryPolicy ? 'service_credential_required' : 'client_declared_pairing',
+        claimed_client_id: claimed?.clientId ?? null, identity_assurance: 'pair_credential',
         // Do not persist commands, arguments, search patterns, file bodies, environment or error messages.
         requested_path: typeof call.request.path === 'string' ? call.request.path.slice(0, 4096) : null,
         full_access_requested: call.request.full_access === true
@@ -550,8 +414,9 @@ function unary(handler: (request: ObjectValue, signal: AbortSignal, clientId?: s
       // Health probes are not business operations and would otherwise dominate the log.
       const audited = !call.getPath().endsWith('/Health')
       if (audited && !await record({ event_type: 'rpc_started' })) return
+      let principal: PairRecord
       try {
-        await access.authorize(call.metadata, call.getPeer())
+        principal = access.authenticate(call.metadata)
       } catch (error) {
         if (audited && !await record({ event_type: 'rpc_rejected', reason_code: 'CLIENT_NOT_VERIFIED', paired_client: false })) return
         callback(asServiceError(error), null)
@@ -560,22 +425,39 @@ function unary(handler: (request: ObjectValue, signal: AbortSignal, clientId?: s
       const controller = new AbortController()
       const cancel = (): void => controller.abort(new Error('RPC cancelled.'))
       call.once('cancelled', cancel)
+      if (call.cancelled) cancel()
       const method = call.getPath().split('/').at(-1) ?? ''
       if (method === 'RunCommand' || method === 'ChooseWorkspaceFolder') commandControllers.add(controller)
+      let release: (() => void) | undefined
       try {
         requireAcceptingWork()
-        if (audited && !await record({ event_type: 'rpc_admitted', access_check_passed: true, client_verification_bypassed: access.autoVerify })) return
-        const directories = await directoryPolicy?.authorize(claimed?.clientId, call.metadata.get('x-lens-core-credential')[0])
-        if (directoryPolicy && audited && !await record({ event_type: 'directory_policy_authenticated', authenticated_client_id: claimed?.clientId })) return
+        let grant: ExecutionGrant | undefined
+        let binding: ReturnType<ExecutionGrants['bind']> | undefined
+        try {
+          grant = method === 'Health' ? undefined : grants.get(principal, metadataText(call.metadata, 'x-lens-grant-id'), metadataText(call.metadata, 'x-lens-core-boot-id'))
+          binding = grant === undefined ? undefined : grants.bind(grant, method, call.request, controller)
+        } catch (error) {
+          const failure = asServiceError(error)
+          if (['GRANT_INVALID', 'GRANT_EXPIRED', 'SCOPE_NOT_SYNCHRONIZED'].includes(failure.details)) {
+            throw serviceError(`EXECUTOR_PRE_DISPATCH:${failure.details}`, failure.code)
+          }
+          throw error
+        }
+        release = binding?.release
+        const request = binding?.request ?? call.request
+        if (audited && !await record({ event_type: 'rpc_admitted', access_check_passed: true, authenticated_client_id: principal.client_id, grant_id: grant?.id ?? null })) return
         if (localFolderConsent && call.request.full_access === true) throw serviceError('Local folder consent does not permit full-access bypass.', grpc.status.PERMISSION_DENIED)
-        if (businessMode) enforceBusinessPolicy(method, call.request)
-        const permissions = directories === undefined ? [] : directoryOperationPermissions(method, call.request)
-        const scopedFiles = directories !== undefined ? new WorkspaceFiles(allowedParent, directories, permissions) : localFolderConsent ? new WorkspaceFiles(allowedParent, undefined, [], localGrants[claimed?.clientId ?? ''] ?? []) : defaultFiles
-        let response = await fileContext.run(scopedFiles, async () => {
+        if (businessMode) enforceBusinessPolicy(method, request)
+        const execute = (): Promise<ObjectValue> => fileContext.run(scopedFiles(principal, method, request), async () => {
+          controller.signal.throwIfAborted()
+          assertAuthorization()
           // Check before history idempotency replay too: revocation must not expose old write receipts.
-          if (directories !== undefined && permissions.includes('write')) await files.canonical(strings(call.request.workspace_paths), string(call.request.path), false)
-          return handler(call.request, controller.signal, claimed?.clientId)
+          if (directoryPolicy && ['EditFile', 'PatchFile'].includes(method)) await files.canonical(strings(request.workspace_paths), string(request.path), false)
+          return handler(request, controller.signal, principal.client_id)
         })
+        let response = await (grant === undefined ? execute() : authorizationContext.run({ grant, method }, execute))
+        if (grant) grants.assert(grant, method)
+        controller.signal.throwIfAborted()
         let receipt
         if (call.getPath().endsWith('/ReadFile')) {
           const bytes = Buffer.from(text(response.content), 'utf8')
@@ -593,6 +475,8 @@ function unary(handler: (request: ObjectValue, signal: AbortSignal, clientId?: s
         }
         if (receipt !== undefined) response = { ...response, evidence: receipt }
         if (audited && !await record({ event_type: 'rpc_completed', access_check_passed: true, ...(receipt === undefined ? {} : { evidence: receipt }) })) return
+        if (grant) grants.assert(grant, method)
+        controller.signal.throwIfAborted()
         callback(null, response)
       } catch (error) {
         const denied = error instanceof ResourceBoundaryError || error instanceof BusinessPolicyError || error instanceof DirectoryPolicyError
@@ -600,6 +484,7 @@ function unary(handler: (request: ObjectValue, signal: AbortSignal, clientId?: s
         if (audited && !await record({ event_type: denied ? 'resource_denied' : 'rpc_failed', ...(denied ? { reason_code: error.reasonCode } : {}), grpc_code: failure.code, access_check_passed: true, cancelled: controller.signal.aborted })) return
         callback(failure, null)
       } finally {
+        release?.()
         commandControllers.delete(controller)
         call.off('cancelled', cancel)
       }
@@ -616,6 +501,7 @@ function unary(handler: (request: ObjectValue, signal: AbortSignal, clientId?: s
 // not found" because the first attempt already applied it).
 async function apply(request: ObjectValue, planned: PlannedChange, digest: string, reply: ReplyValue, signal: AbortSignal): Promise<ReplyValue> {
   signal.throwIfAborted()
+  assertAuthorization()
   const record = await history.prepare(string(request.workspace_id), string(request.call_id), [{
     absolutePath: planned.path,
     rootPath: planned.root,
@@ -624,7 +510,8 @@ async function apply(request: ObjectValue, planned: PlannedChange, digest: strin
   }], { digest, reply })
   try {
     signal.throwIfAborted()
-    if (reply.changed === true) await writeAtomic(planned.path, planned.after, planned.before === null)
+    assertAuthorization()
+    if (reply.changed === true) await writeAtomic(planned.path, planned.after, planned.before === null, () => { signal.throwIfAborted(); assertAuthorization() })
   } catch (error) {
     await history.markAborted(record)
     throw error
@@ -806,22 +693,6 @@ function searchExpression(pattern: string, literal: boolean, insensitive: boolea
   if (Buffer.byteLength(pattern) > 4096) throw new RequestError('The grep pattern is too large.')
   try { return new RegExp(literal ? pattern.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&') : pattern, insensitive ? 'iu' : 'u') }
   catch { throw new RequestError('The grep pattern is not a valid regular expression.') }
-}
-
-function metadataText(metadata: grpc.Metadata, name: string): string {
-  const value = metadata.get(name)[0]
-  if (typeof value !== 'string' || value.length === 0) throw serviceError(`${name} is required.`, grpc.status.UNAUTHENTICATED)
-  return value
-}
-
-function normalizeMac(value: string): string {
-  const compact = value.toLowerCase().replaceAll('-', '').replaceAll(':', '')
-  if (!/^[0-9a-f]{12}$/u.test(compact)) throw serviceError('Client MAC is invalid.', grpc.status.UNAUTHENTICATED)
-  return compact.match(/.{2}/gu)?.join(':') ?? ''
-}
-
-function base64(value: string): string {
-  return Buffer.from(value).toString('base64url')
 }
 
 function string(value: unknown): string {

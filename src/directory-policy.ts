@@ -1,6 +1,7 @@
-import { createHash, timingSafeEqual } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import { readFile, realpath, stat } from 'node:fs/promises'
-import { isAbsolute, relative, resolve, sep } from 'node:path'
+import { watch, type FSWatcher } from 'node:fs'
+import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 
 export class DirectoryPolicyError extends Error {
   readonly reasonCode = 'CLIENT_DIRECTORY_DENIED'
@@ -13,7 +14,7 @@ export function containsDirectory(root: string, path: string): boolean {
 
 export type DirectoryPermission = 'list' | 'read' | 'search' | 'write'
 export interface DirectoryGrant { readonly path: string; readonly permissions: readonly DirectoryPermission[] }
-interface Grant { readonly client_id: string; readonly credential_sha256: string; readonly directories: readonly DirectoryGrant[] }
+interface Grant { readonly client_id: string; readonly directories: readonly DirectoryGrant[] }
 
 export function requireDirectoryPermissions(grants: readonly DirectoryGrant[], path: string, permissions: readonly DirectoryPermission[]): void {
   if (!permissions.every(permission => grants.some(grant => containsDirectory(grant.path, path) && grant.permissions.includes(permission)))) {
@@ -34,24 +35,51 @@ export function directoryOperationPermissions(method: string, request: Readonly<
   }
 }
 
-/** Administrator-owned, reloaded for every RPC; invalid or missing policy fails closed. */
+/** Administrator-owned authorization for an already authenticated Core. Requests use the current snapshot. */
 export class DirectoryPolicy {
+  #snapshot: readonly Grant[] | undefined
+  #digest = ''
+  #watcher: FSWatcher | undefined
+  #poll: NodeJS.Timeout | undefined
+  #tail = Promise.resolve()
+  onChanged: () => void = () => undefined
   private constructor(readonly path: string, readonly parent: string) {}
 
   static async load(path: string, parent: string): Promise<DirectoryPolicy> {
     const policy = new DirectoryPolicy(resolve(path), await realpath(parent))
-    await policy.grants()
+    await policy.reload()
+    try {
+      policy.#watcher = watch(await realpath(dirname(policy.path)), (_event, file) => {
+        if (file === null || file === basename(policy.path)) void policy.reload().catch(() => undefined)
+      })
+      policy.#watcher.unref()
+    } catch { /* Periodic reconciliation still enforces changes and read failures. */ }
+    policy.#poll = setInterval(() => { void policy.reload().catch(() => undefined) }, 1000)
+    policy.#poll.unref()
     return policy
   }
 
-  private async grants(): Promise<readonly Grant[]> {
-    const document: unknown = JSON.parse(await readFile(this.path, 'utf8'))
+  close(): void { this.#watcher?.close(); clearInterval(this.#poll) }
+  reload(): Promise<void> {
+    const operation = this.#tail.then(async () => {
+      try {
+        const source = await readFile(this.path, 'utf8'), hash = createHash('sha256').update(source).digest('hex')
+        if (hash === this.#digest && this.#snapshot !== undefined) return
+        const next = await this.parse(source)
+        this.#snapshot = next; this.#digest = hash; this.onChanged()
+      } catch (error) { this.#snapshot = undefined; this.#digest = ''; this.onChanged(); throw error }
+    })
+    this.#tail = operation.catch(() => undefined)
+    return operation
+  }
+
+  private async parse(source: string): Promise<readonly Grant[]> {
+    const document: unknown = JSON.parse(source)
     if (typeof document !== 'object' || document === null || !('clients' in document) || !Array.isArray(document.clients)) throw new DirectoryPolicyError('Invalid directory policy.')
     const ids = new Set<string>()
     const grants: Grant[] = []
     for (const entry of document.clients as unknown[]) {
       if (typeof entry !== 'object' || entry === null || !('client_id' in entry) || typeof entry.client_id !== 'string'
-        || !('credential_sha256' in entry) || typeof entry.credential_sha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(entry.credential_sha256)
         || !('directories' in entry) || !Array.isArray(entry.directories)
         || ids.has(entry.client_id)) throw new DirectoryPolicyError('Invalid directory policy client.')
       ids.add(entry.client_id)
@@ -66,17 +94,14 @@ export class DirectoryPolicy {
         if (!containsDirectory(this.parent, canonical) || !(await stat(canonical)).isDirectory()) throw new DirectoryPolicyError('Invalid directory policy root.')
         return { path: canonical, permissions: directory.permissions as DirectoryPermission[] }
       }))
-      grants.push({ client_id: entry.client_id, credential_sha256: entry.credential_sha256, directories })
+      grants.push({ client_id: entry.client_id, directories })
     }
     return grants
   }
 
-  async authorize(clientId: string | undefined, token: unknown): Promise<readonly DirectoryGrant[]> {
-    const grant = (await this.grants()).find(entry => entry.client_id === clientId)
-    if (!grant || typeof token !== 'string' || !/^[A-Za-z0-9_-]{43}$/u.test(token)
-      || !timingSafeEqual(Buffer.from(grant.credential_sha256, 'hex'), createHash('sha256').update(token).digest())) {
-      throw new DirectoryPolicyError('Core service credential is not authorized.')
-    }
+  authorize(clientId: string): readonly DirectoryGrant[] {
+    const grant = this.#snapshot?.find(entry => entry.client_id === clientId)
+    if (!grant) throw new DirectoryPolicyError('Core client has no active directory authorization.')
     return grant.directories
   }
 }

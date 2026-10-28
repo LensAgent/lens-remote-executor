@@ -24,10 +24,10 @@ pnpm install
 pnpm run typecheck
 pnpm run lint
 pnpm run build
-EXECUTOR_ALLOWED_PARENT_DIR="$HOME" EXECUTOR_AUTO_VERIFY=true pnpm run dev
+EXECUTOR_ALLOWED_PARENT_DIR="$HOME" pnpm run dev
 ```
 
-`EXECUTOR_ALLOWED_PARENT_DIR` 限定可浏览/创建 Workspace 的根目录，未设置时默认为进程自身的 `cwd()`。使用 `$HOME` 而不是仓库目录，是因为 WebUI 的 "New Project" 文件夹浏览器直接把该目录作为默认起始位置——设为仓库目录会让浏览器只能看到这一个 checkout，设为 `$HOME` 才能匹配原生 Finder/Explorer"默认从主目录开始"的习惯。`EXECUTOR_AUTO_VERIFY=true` 仅用于受控本地开发，跳过 `config/pair.json` 的人工审批；生产部署应省略该变量并手动审批调用方。
+`EXECUTOR_ALLOWED_PARENT_DIR` 限定可浏览/创建 Workspace 的根目录，未设置时默认为进程自身的 `cwd()`。使用 `$HOME` 而不是仓库目录，是因为 WebUI 的 "New Project" 文件夹浏览器直接把该目录作为默认起始位置——设为仓库目录会让浏览器只能看到这一个 checkout，设为 `$HOME` 才能匹配原生 Finder/Explorer"默认从主目录开始"的习惯。协议 11 不再支持 `EXECUTOR_AUTO_VERIFY=true`。Core 自动发起配对并保存独立凭据；Launcher 可批准本机已确认的申请，远程申请需管理员批准。
 
 `EXECUTOR_STATE_DIR` 指定文件历史的存放位置，未设置时默认为进程 `cwd()` 下的 `executor-state/`。每个 Workspace 一个裸 Git 仓库（`workspaces/<workspace-id>/history.git`）加一个单调 `sequence` 文件，目录根下另有 `executor.lock`（单写者 pid）和 `state.json`（该存储的稳定身份）；该目录位于 Workspace 之外，本服务从不接触用户自己的 `.git`。历史仓库的 `lens.storageVersion=3` 与记录的 `version: 3` 标记当前原生 Git 格式。此前的 zstd 历史（version 2）及无标记旧仓库会被明确拒绝，不能直接复用。
 
@@ -51,7 +51,7 @@ EXECUTOR_ALLOWED_PARENT_DIR=/srv/workspaces node dist/main.js
 
 本服务通过 gRPC 暴露以下能力：`Health`、`Identity`、`Shutdown`、`ReadFile`、`ViewImage`、`EditFile`、`PatchFile`、`RevertCall`、`DescribeCallHistory`、`DeleteCallHistory`、`Glob`、`Grep`、`BrowseProject`、`RunCommand`、`ListAllowedParent`、`ValidateWorkspacePaths`、`OpenInFileManager`、`ChooseWorkspaceFolder`（完整契约见 [`proto/executor.proto`](./proto/executor.proto)）。
 
-- `ReadFile`/`EditFile`/`PatchFile`/`RevertCall`/`DescribeCallHistory`/`Glob`/`Grep`/`BrowseProject` 通过 `src/filesystem.ts` 的 `WorkspaceFiles` 做路径校验。普通访问的 Workspace 根目录必须位于允许父目录内，目标必须落在这些根目录内；`full_access=true` 明确放开这些文件路径边界，调用方仍须授权该访问。
+- `ReadFile`/`EditFile`/`PatchFile`/`RevertCall`/`DescribeCallHistory`/`Glob`/`Grep`/`BrowseProject` 通过 `src/filesystem.ts` 的 `WorkspaceFiles` 做路径校验。普通访问的 Workspace 根目录必须位于允许父目录内，目标必须落在这些根目录内；`full_access=true` 明确放开这些 Workspace 路径边界，调用方仍须授权该访问。配对、目录策略、TLS 材料及受管状态目录始终禁止通过 Workspace 文件操作访问，解析别名和符号链接后同样生效。
 - `RunCommand` **不提供 OS 级沙箱**：命令本身可以是任意可执行文件（包括 `bash`/`pwsh`/`sh` 等解释器），一旦启动，其行为完全由该命令自身决定，不受 Workspace 边界约束——校验只发生在命令的起始 `cwd` 上。生产部署必须把这当作等同于该 OS 账户完整文件系统权限的信任边界，不能把 Workspace 校验当作强隔离。
 - `EditFile`/`PatchFile` 必须带 `workspace_id` 和 `call_id`：本服务在写盘**之前**把修改前后的精确字节记进自己的文件历史（`src/history.ts`），写盘后再确认该记录。修改前后的内容不回传给 `lens-core`，`lens-core` 也不保存文件字节或对象 id。中途崩溃会留下一条 `PREPARED` 记录；原生 Git blob OID 标识修改前后的精确字节；按同一 Git 对象格式计算磁盘内容的 blob OID 即可判定写入是否落盘（`COMMITTED`/`ABORTED`），两者都不匹配则记为 `UNKNOWN` 且默认不可 revert，本服务不会自动重试。
 - `RevertCall` 按本服务自己的 per-Workspace `sequence` 逆序还原，先对涉及的每个路径做完整 preflight：磁盘上的内容必须仍然是该 Call 写下的那份。任何一处不符就返回 `conflicts` 且**什么都不写**，除非显式传 `force=true`。因此"文件在这之后被别人改过"或"调用方漏掉了链条中间的某个 Call"都会得到拒绝，而不是被覆盖。revert 自身也作为一次变更被记录，所以 revert 可以被 revert。冲突原因有 `content_changed`、`unresolved`、`missing_record`、`outside_workspace` 四种；`force` 只豁免前两种，**永不豁免 `outside_workspace`**——那是 Workspace 边界，不是内容分歧。
@@ -68,20 +68,11 @@ EXECUTOR_ALLOWED_PARENT_DIR=/srv/workspaces node dist/main.js
 
 For one Core per client, set `EXECUTOR_DIRECTORY_POLICY_PATH` to an administrator-owned JSON file following
 [`config/directory-policy.example.json`](./config/directory-policy.example.json). This is separate from the browser Pair credential.
-Each `clients` entry binds an approved Core `client_id` from the Executor pair file to a `credential_sha256` and `directories` entries containing an absolute `path` and explicit `permissions`.
-Generate an independent service credential for each Core with Node:
+Each `clients` entry binds an authenticated Core `client_id` to `directories` entries containing an absolute `path` and explicit `permissions`. Pairing owns authentication; the directory policy only narrows the already authenticated Core's local access. The former `credential_sha256` field is no longer used for a second authentication check.
 
-```sh
-node --input-type=module -e "import{randomBytes,createHash}from'node:crypto';const token=randomBytes(32).toString('base64url');console.log('Core credential:',token);console.log('Executor SHA-256:',createHash('sha256').update(token).digest('hex'))"
-```
+Core automatically creates and persists its service credential, confirms possession, and waits for approval. Keep Core identity and credential files private and outside shared directories. Core's optional `executor.credentialPath` overrides the default credential file beside its identity file.
 
-Store only the token in a private file on that Core. Configure Core `executor.identityPath` and
-`executor.credentialPath` (file path relative to its installation root); restart Core after changing these settings.
-Keep the identity stable, manually approve its Executor pair record, then place its `client_id`, token hash and directories in the policy.
-Do not reuse a browser credential or another Core's service credential. A client must pass both pairing and service-credential checks.
-
-The Executor reloads policy on every RPC; removed grants, replaced token hashes and malformed/missing files deny subsequent operations.
-An in-flight operation keeps its admitted policy snapshot. Setting/unsetting the policy environment variable requires restarting Executor.
+Policy changes are compiled into an in-memory snapshot. A file watcher plus a one-second reconciliation poll loads updates; invalid or missing policy fails closed. Applied changes invalidate active grants and cancel their managed operations. Setting/unsetting the policy environment variable requires restarting Executor.
 Empty directory lists grant no file access. Workspace roots must be wholly inside a grant; selecting the shared parent does not confer access.
 The parent folder browser returns only the client's grant paths, not other clients' folders.
 Read, image, search and browse operations use canonical Workspace path checks. Permissions inherit into descendants; matching grants combine by union, not most-specific override. Missing permissions deny access:
@@ -98,19 +89,25 @@ Writes may internally read existing bytes for edits/history but do not authorize
 Legacy string directory entries retain `list`, `read`, `search` only. Empty permissions grant nothing.
 `full_access`, Workspace directory creation, history access/revert, arbitrary commands and OS file dialogs remain disabled. No `delete` permission is accepted because there is no standalone delete-file RPC.
 `EXECUTOR_BUSINESS_MODE=true` still overrides write grants and enforces read-only operations. Audit queries retain caller scope.
-Local first-contact autoapproval and `EXECUTOR_AUTO_VERIFY=true` are not allowed in directory-policy mode.
+Local approval only activates a confirmed Pair request; it never adds directory permissions. `EXECUTOR_AUTO_VERIFY=true` is rejected in every mode.
 Audit/evidence/history/pairing/policy directories must be outside `EXECUTOR_ALLOWED_PARENT_DIR`.
 Do not put Core identity or credential files inside shared directories. Non-loopback deployment requires Executor TLS and trusted TLS configuration on Core.
 Secure policy, pairing and credential files with OS permissions; possession of a copied service credential plus its declared identity permits impersonation.
 This is not employee authentication or an OS sandbox: a shared-server administrator can bypass it, concurrent malicious filesystem replacement is not prevented,
-and revocation cannot recall content already returned to a Core or model. No RPC schema changes are required.
+and revocation cannot recall content already returned to a Core or model. Core and Executor must both use protocol 11.
 
-- 原生客户端每次请求提交 MAC 和硬件 ID；浏览器提交浏览器指纹。请求头分别对应 `x-lens-client-kind`、`x-lens-client-mac`、`x-lens-hardware-id`、`x-lens-browser-fingerprint`。
-- 未知客户端会被拒绝；已知客户端的验证状态保存在 `config/pair.json`（`EXECUTOR_PAIR_PATH` 可覆盖路径），初始值为 `isVerified=false`，需要手动改为 `true` 才允许访问。
-- `EXECUTOR_AUTO_VERIFY=true` 会跳过上述校验，仅用于受控本地开发。
-- 监听非 loopback 地址时必须启用 TLS（`EXECUTOR_TLS_ENABLED=true` 及对应的 `EXECUTOR_TLS_CERT_FILE`/`EXECUTOR_TLS_KEY_FILE`/`EXECUTOR_TLS_CA_FILE`），否则进程启动时会直接失败。
+### Pair v2 and execution grants
 
-该机制是本地设备白名单，不是强身份认证；用户负责网络和传输安全。
+- `PairStart → PairConfirm → approval` proves the Core received its random credential before the pending record becomes approvable. The versioned Pair document tracks pending, active and revoked states; equal device metadata never replaces a credential.
+- Every protected RPC verifies the Core credential against the current memory snapshot. The same-machine source is only an automatic-enrollment hint for Launcher, not an authentication bypass.
+- Business RPCs additionally carry `x-lens-grant-id`. An installed Grant binds the authenticated Core, current Executor boot, subject scope/version, run and workspace roots. Paths are canonicalized by Executor and cannot be replaced by a later business request.
+- Grants last at most 30 seconds. Core supplies an absolute deadline after rechecking current authority; renewal does not turn delayed messages into a fresh full lease. Core and Executor clocks must be synchronized. Expiry and scope invalidation cancel managed RPCs and commands; already committed effects are not rolled back.
+- Core retries an invalid or expired Grant only when Executor marks the refusal as occurring before the business handler starts. Expiry after a handler starts never replays the operation.
+- Shared-filesystem Grants also restrict access to the originating Core's configuration, pairing and transport control files and their staging directories. These restrictions only narrow Executor's mandatory local protections; full access does not remove them.
+- `RevokeScope` advances a monotonic in-memory scope watermark and acknowledges application. A new Executor boot clears grants and requires Core to synchronize scope versions before installing new ones; messages for the previous boot are refused.
+- Pair and directory files are watched and reconciled once per second. A write is effective when the component publishes its new snapshot, not merely when an external editor saves. Recovery preserves identity and policy generations instead of deleting and silently reapproving a revoked subject.
+- Pair mutations use a shared lock and atomic replacement. Existing legacy records do not acquire new credentials automatically; use explicit local recovery before reenrollment.
+- Non-loopback listeners still require TLS. This protocol provides no OS sandbox; process execution retains the host account's authority.
 
 ## 组件标识与优雅停止
 
@@ -125,7 +122,7 @@ Shutdown  -> { status: "stopping", ... }，随后进程退出
 
 `Shutdown` 只接受 loopback 调用方，其余返回 `PERMISSION_DENIED`：监听地址可能在 LAN 上，而该 RPC 不受 pair 文件保护，未加限制就等于一个任何人可触发的远程停止。`SIGINT`/`SIGTERM` 仍然可用于交互式终端，但不是对外声明的停止机制。
 
-`software_version` 和 `protocols` 的唯一来源是 `package.json`（顶层 `version` 与 `lens` 段），因此管理程序在进程未运行时也能读到同样的值。`core-executor-rpc` 当前为 `8`，必须与 `lens-core` 声明的整数严格相等；Core 和 Executor 需要同时更新到匹配的协议版本。
+`software_version` 和 `protocols` 的唯一来源是 `package.json`（顶层 `version` 与 `lens` 段），因此管理程序在进程未运行时也能读到同样的值。`core-executor-rpc` 当前为 `11`，必须与 `lens-core` 声明的整数严格相等；Core 和 Executor 需要同时更新到匹配的协议版本。
 
 ## 许可证
 

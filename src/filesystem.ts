@@ -28,25 +28,49 @@ export interface PlannedChange {
   readonly unitsApplied: number
 }
 
+export interface ProtectedResource { readonly path: string; readonly kind: 'file' | 'directory' }
+
+/** Keep both configured names and canonical targets, including not-yet-created control files. */
+export async function resolveProtectedResources(resources: readonly ProtectedResource[]): Promise<readonly ProtectedResource[]> {
+  const result: ProtectedResource[] = []
+  for (const resource of resources) {
+    const path = resolve(resource.path), existingParent = await nearestExisting(path)
+    const canonical = resolve(await realpath(existingParent), relative(existingParent, path))
+    result.push({ ...resource, path })
+    if (canonical !== path) result.push({ ...resource, path: canonical })
+  }
+  return result
+}
+
 export class WorkspaceFiles {
   readonly #parent: Promise<string>
 
-  constructor(readonly allowedParent: string, readonly allowedDirectories?: readonly DirectoryGrant[], readonly requiredPermissions: readonly DirectoryPermission[] = [], readonly consentedRoots: readonly string[] = []) {
+  constructor(readonly allowedParent: string, readonly allowedDirectories?: readonly DirectoryGrant[], readonly requiredPermissions: readonly DirectoryPermission[] = [], readonly consentedRoots: readonly string[] = [], readonly checkAuthorization: () => void = () => undefined, readonly protectedResources: readonly ProtectedResource[] = []) {
     this.#parent = realpath(allowedParent)
   }
 
-  async validateRoots(paths: readonly string[], createIfMissing = false): Promise<{ readonly paths: readonly string[]; readonly created: boolean }> {
+  async validateRoots(paths: readonly string[], createIfMissing = false, allowMissing = false): Promise<{ readonly paths: readonly string[]; readonly created: boolean }> {
+    this.checkAuthorization()
     const parent = await this.#parent
     const roots: string[] = []
     let created = false
     for (const value of paths) {
-      const candidate = resolve(isAbsolute(value) ? value : resolve(parent, value))
+      const requested = resolve(isAbsolute(value) ? value : resolve(parent, value))
+      const existingParent = await nearestExisting(requested)
+      const candidate = resolve(await realpath(existingParent), relative(existingParent, requested))
+      this.#checkProtected(candidate)
       if (!inside(parent, candidate) && !this.consentedRoots.some(root => inside(root, candidate))) throw new ResourceBoundaryError('Workspace path is outside the allowed parent.')
+      if (allowMissing && !createIfMissing && candidate !== await realpath(existingParent)) {
+        if (this.allowedDirectories && !this.allowedDirectories.some(directory => directory.permissions.length > 0 && containsDirectory(directory.path, candidate))) throw new DirectoryPolicyError('Workspace is outside this Core client’s authorized directories.')
+        roots.push(candidate)
+        continue
+      }
       if (createIfMissing) {
         try {
           await stat(candidate)
         } catch (error) {
           if (!missing(error)) throw error
+          this.checkAuthorization()
           await mkdir(candidate, { recursive: true })
           created = true
         }
@@ -227,14 +251,26 @@ export class WorkspaceFiles {
       const start = await this.existing([root], path || '.', fullAccess)
       if (!fullAccess && !inside(root, start)) continue
       for await (const file of walk(root, start, includeHidden)) {
-        this.checkPermissions(await realpath(file.absolutePath))
+        const canonical = await realpath(file.absolutePath)
+        if (this.#isProtected(canonical)) continue
+        this.checkPermissions(canonical)
         yield file
       }
     }
   }
 
   checkPermissions(path: string, permissions = this.requiredPermissions): void {
+    this.checkAuthorization()
+    this.#checkProtected(path)
     if (this.allowedDirectories) requireDirectoryPermissions(this.allowedDirectories, path, permissions)
+  }
+
+  #isProtected(path: string): boolean {
+    return this.protectedResources.some(resource => resource.kind === 'file' ? relative(resource.path, path) === '' : inside(resource.path, path))
+  }
+
+  #checkProtected(path: string): void {
+    if (this.#isProtected(path)) throw new ResourceBoundaryError('Executor control resources are not accessible through Workspace operations.')
   }
 
   async existing(paths: readonly string[], path: string, fullAccess = false, checkPermissions = true): Promise<string> {
@@ -261,13 +297,15 @@ export class WorkspaceFiles {
 // mode is "the write did not happen", not "the file is corrupt". On Windows a rename over a file
 // held open by another process fails, which lands in that same safe case. Callers must have
 // validated the path through WorkspaceFiles first; this function does no containment checking.
-export async function writeAtomic(path: string, bytes: Buffer, createOnly = false): Promise<void> {
+export async function writeAtomic(path: string, bytes: Buffer, createOnly = false, authorize: () => void = () => undefined): Promise<void> {
+  authorize()
   await mkdir(dirname(path), { recursive: true })
   const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`
   try {
     const mode = await stat(path).then((info) => info.mode, (error: unknown) => { if (!missing(error)) throw error; return undefined })
     await writeFile(temporary, bytes)
     if (mode !== undefined) await chmod(temporary, mode)
+    authorize()
     if (createOnly) {
       await link(temporary, path)
       await unlink(temporary).catch(() => undefined)
