@@ -120,6 +120,8 @@ message ReadFileRequest {
   int32 max_lines = 5; // Zero defaults to 2000; at most 10000.
   int32 max_bytes = 6; // Zero defaults to 65536; otherwise 4..262144.
   int64 offset = 7; // UTF-8 byte offset for continuation; excludes start_line > 1.
+  bool directory_nul_delimited = 8; // Directory entries use NUL terminators instead of newlines.
+  string directory_digest = 9; // Required for nonzero NUL-delimited directory offsets.
 }
 message ReadFileResponse {
   string content = 1;
@@ -131,6 +133,7 @@ message ReadFileResponse {
   string kind = 7; // file | directory; directory content lists sorted names, with / for directories.
   int64 total_entries = 8; // Directory entry count, zero for a file.
   EvidenceReceipt evidence = 9;
+  string directory_digest = 10; // SHA-256 of the complete NUL-delimited directory listing.
 }
 message ReadPdfRequest {
   repeated string workspace_paths = 1;

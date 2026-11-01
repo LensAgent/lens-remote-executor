@@ -1,5 +1,5 @@
 import { RequestError, requestPathFailure } from './request-error.js'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { chmod, link, lstat, mkdir, open, readdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import ignore from 'ignore'
@@ -118,8 +118,9 @@ export class WorkspaceFiles {
   }
 
   async read(paths: readonly string[], path: string, fullAccess: boolean, maxBytes = 1048576,
-    options: { readonly startLine?: number; readonly maxLines?: number; readonly offset?: number; readonly textOnly?: boolean; readonly signal?: AbortSignal } = {}
-  ): Promise<{ readonly content: string; readonly truncated: boolean; readonly offset: number; readonly next_offset: number; readonly eof: boolean; readonly size_bytes: number; readonly kind: string; readonly total_entries: number }> {
+    options: { readonly startLine?: number; readonly maxLines?: number; readonly offset?: number; readonly textOnly?: boolean; readonly signal?: AbortSignal;
+      readonly directoryNulDelimited?: boolean; readonly directoryDigest?: string } = {}
+  ): Promise<{ readonly content: string; readonly truncated: boolean; readonly offset: number; readonly next_offset: number; readonly eof: boolean; readonly size_bytes: number; readonly kind: string; readonly total_entries: number; readonly directory_digest?: string }> {
     const startLine = options.startLine ?? 1
     const maxLines = options.maxLines ?? Number.MAX_SAFE_INTEGER
     let position = options.offset ?? 0
@@ -127,11 +128,14 @@ export class WorkspaceFiles {
     if (!Number.isSafeInteger(startLine) || startLine < 1 || !Number.isSafeInteger(maxLines) || maxLines < 1) throw new RequestError('Line numbers and limits must be positive integers.')
     if (!Number.isSafeInteger(position) || position < 0) throw new RequestError('offset must be a non-negative safe integer.')
     if (position !== 0 && startLine !== 1) throw new RequestError('Use start_line or offset, not both.')
+    if (options.directoryDigest !== undefined && (!options.directoryNulDelimited || !/^[0-9a-f]{64}$/u.test(options.directoryDigest))) throw new RequestError('directory_digest requires a NUL-delimited directory listing and a SHA-256 digest.')
+    if (options.directoryNulDelimited && position !== 0 && options.directoryDigest === undefined) throw new RequestError('directory_digest is required to continue a NUL-delimited directory listing.')
     options.signal?.throwIfAborted()
     const target = await this.existing(paths, path, fullAccess, false)
     const directory = (await stat(target)).isDirectory()
     this.checkPermissions(target, directory ? ['list'] : this.requiredPermissions)
-    if (directory) return readDirectory(target, position, startLine, maxLines, maxBytes, options.signal)
+    if (directory) return readDirectory(target, position, startLine, maxLines, maxBytes, options.directoryNulDelimited === true, options.directoryDigest, options.signal)
+    if (options.directoryNulDelimited || options.directoryDigest !== undefined) throw new RequestError('Directory listing options require a directory.')
     const handle = await open(target, 'r')
     try {
       const info = await handle.stat()
@@ -399,8 +403,8 @@ export async function writeAtomic(path: string, bytes: Buffer, createOnly = fals
   }
 }
 
-function utf8Text(bytes: Buffer): string {
-  if (bytes.includes(0)) throw new RequestError('File contains binary data; use a binary-aware tool instead.')
+function utf8Text(bytes: Buffer, allowNul = false): string {
+  if (!allowNul && bytes.includes(0)) throw new RequestError('File contains binary data; use a binary-aware tool instead.')
   try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes) }
   catch { throw new RequestError('File is not valid UTF-8, or offset splits a UTF-8 character.') }
 }
@@ -492,21 +496,25 @@ async function editableBytes(target: string, path: string): Promise<Buffer> {
   } finally { await handle.close() }
 }
 
-async function readDirectory(path: string, offset: number, startLine: number, maxLines: number, maxBytes: number, signal?: AbortSignal) {
+async function readDirectory(path: string, offset: number, startLine: number, maxLines: number, maxBytes: number,
+  nulDelimited: boolean, expectedDigest?: string, signal?: AbortSignal) {
   signal?.throwIfAborted()
   const names = (await readdir(path, { withFileTypes: true })).map(entry => entry.name + (entry.isDirectory() ? '/' : '')).sort()
-  const bytes = Buffer.from(names.map(name => `${name}\n`).join(''))
+  const terminator = nulDelimited ? '\0' : '\n'
+  const bytes = Buffer.from(names.map(name => `${name}${terminator}`).join(''))
+  const directoryDigest = nulDelimited ? createHash('sha256').update(bytes).digest('hex') : undefined
+  if (expectedDigest !== undefined && expectedDigest !== directoryDigest) throw new RequestError('Directory contents changed; restart the listing.', 'conflict')
   signal?.throwIfAborted()
   if (offset > bytes.length) throw new RequestError('offset is beyond the end of the directory listing.')
   if (startLine > 1) {
     let line = 1
-    while (offset < bytes.length && line < startLine) { if (bytes[offset] === 10) line += 1; offset += 1 }
+    while (offset < bytes.length && line < startLine) { if (bytes[offset] === (nulDelimited ? 0 : 10)) line += 1; offset += 1 }
   }
   let end = Math.min(bytes.length, offset + maxBytes)
   let lines = 0
-  for (let index = offset; index < end; index += 1) { if (bytes[index] === 10 && ++lines === maxLines) { end = index + 1; break } }
+  for (let index = offset; index < end; index += 1) { if (bytes[index] === (nulDelimited ? 0 : 10) && ++lines === maxLines) { end = index + 1; break } }
   while (end < bytes.length && end > offset && ((bytes[end] ?? 0) & 0xc0) === 0x80) end -= 1
-  const content = utf8Text(bytes.subarray(offset, end))
+  const content = utf8Text(bytes.subarray(offset, end), nulDelimited)
   return { content, truncated: end < bytes.length, offset, next_offset: end, eof: end === bytes.length,
-    size_bytes: bytes.length, kind: 'directory', total_entries: names.length }
+    size_bytes: bytes.length, kind: 'directory', total_entries: names.length, ...(directoryDigest === undefined ? {} : { directory_digest: directoryDigest }) }
 }

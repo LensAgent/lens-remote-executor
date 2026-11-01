@@ -201,7 +201,9 @@ server.addService(loaded.lens.executor.v1.Executor.service, {
     ...await files.read(strings(request.workspace_paths), string(request.path), request.full_access === true, range(request.max_bytes, 65536, 4, 262144), {
       startLine: range(request.start_line, 1, 1, Number.MAX_SAFE_INTEGER),
       maxLines: range(request.max_lines, 2000, 1, 10000),
-      offset: range(request.offset, 0, 0, Number.MAX_SAFE_INTEGER), textOnly: true, signal
+      offset: range(request.offset, 0, 0, Number.MAX_SAFE_INTEGER), textOnly: true,
+      directoryNulDelimited: request.directory_nul_delimited === true,
+      ...(typeof request.directory_digest === 'string' && request.directory_digest.length > 0 ? { directoryDigest: request.directory_digest } : {}), signal
     })
   })),
   viewImage: unary(async (request) => files.viewImage(strings(request.workspace_paths), string(request.path), request.full_access === true)),
