@@ -87,6 +87,58 @@ test('history rejects a recorded file replaced by an outside symlink', async t =
   assert.equal(await readFile(inside, 'utf8'), 'after')
 })
 
+test('history previews only simulated paths and distinguishes absent and empty files', async t => {
+  const { history, path, git, prepare, validate } = await setup(t)
+  await writeFile(path, 'current')
+  const record = await prepare('edit', Buffer.alloc(0), Buffer.from('current'))
+  await history.markCommitted(record)
+  const listing = await history.describe('workspace', ['edit'], validate)
+  assert.equal(listing.preview, undefined)
+  const preview = (await history.describe('workspace', ['edit'], validate, path)).preview
+  assert.equal(preview?.currentText, 'current')
+  assert.equal(preview.targetText, '')
+  assert.equal(preview.currentExists, true)
+  assert.equal(preview.targetExists, true)
+  assert.equal(preview.currentHash, git(['hash-object', '--stdin'], Buffer.from('current')).toString().trim())
+  assert.equal(preview.targetHash, git(['hash-object', '--stdin'], Buffer.alloc(0)).toString().trim())
+  assert.equal(await readFile(path, 'utf8'), 'current')
+  await assert.rejects(history.describe('workspace', ['edit'], validate, `${path}.other`), /not part of this revert/u)
+  await assert.rejects(history.describe('missing-workspace', ['edit'], validate, path), /not part of this revert/u)
+  await assert.rejects(history.describe('workspace', ['edit'], () => Promise.reject(new Error('denied')), path), /not part of this revert/u)
+  const created = await prepare('create', null, Buffer.from('current'))
+  await history.markCommitted(created)
+  const removal = (await history.describe('workspace', ['create'], validate, path)).preview
+  assert.equal(removal?.targetExists, false)
+  assert.equal(removal.targetHash, '')
+  assert.equal(removal.targetText, '')
+  await unlink(path)
+  const missing = (await history.describe('workspace', ['edit'], validate, path)).preview
+  assert.equal(missing?.currentExists, false)
+  assert.equal(missing.currentHash, '')
+})
+
+test('history previews bound UTF-8 text and withhold binary bodies', async t => {
+  const { history, path, prepare, validate } = await setup(t)
+  const before = Buffer.from(`${'a'.repeat(131071)}\u4e2dextra`)
+  const after = Buffer.from('\u2600'.repeat(50000))
+  await writeFile(path, after)
+  const record = await prepare('large', before, after)
+  await history.markCommitted(record)
+  const preview = (await history.describe('workspace', ['large'], validate, path)).preview
+  assert.equal(preview?.binary, false)
+  assert.equal(preview.truncated, true)
+  assert.ok(Buffer.byteLength(preview.currentText) + Buffer.byteLength(preview.targetText) <= 256 * 1024)
+  assert.equal(preview.targetText, 'a'.repeat(131071))
+  assert.equal(preview.currentText.includes('\ufffd'), false)
+  const binary = await prepare('binary', Buffer.from([0xff, 0]), after)
+  await history.markCommitted(binary)
+  const binaryPreview = (await history.describe('workspace', ['binary'], validate, path)).preview
+  assert.equal(binaryPreview?.binary, true)
+  assert.equal(binaryPreview.currentText, '')
+  assert.equal(binaryPreview.targetText, '')
+  assert.ok(binaryPreview.currentHash && binaryPreview.targetHash)
+})
+
 test('history stores native Git blobs and resolves prepared writes using original bytes, including deletion', async t => {
   const { history, path, git, prepare } = await setup(t)
   const before = Buffer.from([0, 255, 10, 128, 1])

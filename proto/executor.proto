@@ -264,6 +264,7 @@ message RevertConflict {
   // no_history: this Workspace has no history store at all.
   // outside_workspace: the recorded path is no longer inside the Workspace roots. `force` never
   //   waives this one -- it is a containment boundary, not a content disagreement.
+  // path_changed: the recorded path resolves to a different file; `force` never waives it.
   string reason = 3;
 }
 
@@ -275,6 +276,8 @@ message DescribeCallHistoryRequest {
   string workspace_id = 2;
   repeated string call_ids = 3;
   bool full_access = 4;
+  // Optional path from this request's simulated files; arbitrary history objects are not readable.
+  string preview_path = 5;
 }
 message DescribeCallHistoryResponse {
   bool revertable = 1;
@@ -282,6 +285,20 @@ message DescribeCallHistoryResponse {
   repeated RevertConflict conflicts = 3;
   // The net effect on each path if the revert ran now.
   repeated RevertedFile files = 4;
+  // Absent when no file preview was requested or the Executor does not support it.
+  FileHistoryPreview preview = 5;
+}
+message FileHistoryPreview {
+  string path = 1;
+  // Git blob object ids; empty when the corresponding file does not exist.
+  string current_hash = 2;
+  string target_hash = 3;
+  string current_text = 4;
+  string target_text = 5;
+  bool binary = 6;
+  bool truncated = 7;
+  bool current_exists = 8;
+  bool target_exists = 9;
 }
 message DescribedCall {
   string call_id = 1;

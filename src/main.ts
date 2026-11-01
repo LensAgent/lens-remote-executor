@@ -237,12 +237,18 @@ server.addService(loaded.lens.executor.v1.Executor.service, {
   describeCallHistory: unary(async (request) => {
     const roots = strings(request.workspace_paths)
     const fullAccess = request.full_access === true
-    const outcome = await history.describe(string(request.workspace_id), strings(request.call_ids), (path) => files.canonical(roots, path, fullAccess))
+    const previewPath = optionalString(request.preview_path)
+    const outcome = await history.describe(string(request.workspace_id), strings(request.call_ids), (path) => files.canonical(roots, path, fullAccess), previewPath)
     return {
       revertable: outcome.revertable,
       calls: outcome.calls.map((entry) => ({ call_id: entry.callId, found: entry.found, status: entry.status, sequence: entry.sequence, paths: entry.paths })),
       conflicts: outcome.conflicts.map((entry) => ({ call_id: entry.callId, path: entry.path, reason: entry.reason })),
-      files: outcome.files.map((entry) => ({ path: entry.path, action: entry.action }))
+      files: outcome.files.map((entry) => ({ path: entry.path, action: entry.action })),
+      ...(outcome.preview === undefined ? {} : { preview: {
+        path: outcome.preview.path, current_hash: outcome.preview.currentHash, target_hash: outcome.preview.targetHash,
+        current_text: outcome.preview.currentText, target_text: outcome.preview.targetText, binary: outcome.preview.binary,
+        truncated: outcome.preview.truncated, current_exists: outcome.preview.currentExists, target_exists: outcome.preview.targetExists
+      } })
     }
   }),
   deleteCallHistory: unary(async (request, signal) => {

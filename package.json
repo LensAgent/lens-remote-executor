@@ -17,7 +17,7 @@
   "lens": {
     "component": "lens-executor",
     "protocols": {
-      "core-executor-rpc": 13
+      "core-executor-rpc": 14
     }
   },
   "files": [

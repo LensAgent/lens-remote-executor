@@ -11,8 +11,8 @@ import type { IdleMaintenance } from './idle-maintenance.js'
 //
 // The Executor owns the file history because it owns the files: the exact bytes before a change,
 // the exact bytes written, and whether the write actually landed are only observable here. Core
-// keeps call semantics (which Call, which Policy, which Agent) and never sees file bytes or object
-// ids. See lens-core docs/architecture/harness-level3/09-file-snapshot-storage-decision.md.
+// keeps call semantics (which Call, which Policy, which Agent). Bounded preview bytes and blob ids
+// leave the Executor only for an authorized file-history preview.
 //
 // Storage is one bare Git repository per Workspace, outside the Workspace itself, so it never
 // interacts with the user's own .git, index, branches or .gitignore. Git is used as a content
@@ -99,6 +99,19 @@ export interface DescribeOutcome {
   readonly conflicts: readonly RevertConflict[]
   // The net effect on each path if the revert ran right now.
   readonly files: readonly { readonly path: string; readonly action: 'restored' | 'deleted' }[]
+  readonly preview?: FileHistoryPreview
+}
+
+export interface FileHistoryPreview {
+  readonly path: string
+  readonly currentHash: string
+  readonly targetHash: string
+  readonly currentText: string
+  readonly targetText: string
+  readonly binary: boolean
+  readonly truncated: boolean
+  readonly currentExists: boolean
+  readonly targetExists: boolean
 }
 
 interface Plan {
@@ -381,8 +394,9 @@ export class FileHistory {
   // a clean preview and a failing revert cannot disagree about the same input. Read-only and
   // unlocked; the answer is a snapshot that another writer can invalidate, which is why RevertCall
   // re-runs the simulation itself instead of trusting a previous preview.
-  async describe(workspaceId: string, callIds: readonly string[], validate: (absolutePath: string) => Promise<string>): Promise<DescribeOutcome> {
+  async describe(workspaceId: string, callIds: readonly string[], validate: (absolutePath: string) => Promise<string>, previewPath?: string): Promise<DescribeOutcome> {
     if (!await exists(this.#gitDir(workspaceId))) {
+      if (previewPath !== undefined) throw new RequestError('The preview path is not part of this revert.')
       return {
         revertable: false,
         calls: callIds.map((callId) => ({ callId, found: false, status: '' as const, sequence: 0, paths: [] })),
@@ -401,11 +415,36 @@ export class FileHistory {
       })),
       ...plan.missing.map((callId) => ({ callId, found: false, status: '' as const, sequence: 0, paths: [] }))
     ]
+    let preview: FileHistoryPreview | undefined
+    if (previewPath !== undefined) {
+      const target = plan.target.get(previewPath)
+      if (target === undefined) throw new RequestError('The preview path is not part of this revert.')
+      const path = await historyPath(previewPath, validate)
+      const repository = await this.#repository(workspaceId)
+      const current = await read(path)
+      const destination = target.oid === null ? null : await this.#object(repository, target.oid)
+      if (target.oid !== null && destination === null) throw new Error('The file history target is missing.')
+      const currentPart = previewText(current)
+      const targetPart = previewText(destination)
+      const binary = currentPart.binary || targetPart.binary
+      preview = {
+        path,
+        currentHash: current === null ? '' : blobId(repository.hash, current),
+        targetHash: target.oid ?? '',
+        currentText: binary ? '' : currentPart.text,
+        targetText: binary ? '' : targetPart.text,
+        binary,
+        truncated: currentPart.truncated || targetPart.truncated,
+        currentExists: current !== null,
+        targetExists: destination !== null
+      }
+    }
     return {
       revertable: plan.conflicts.length === 0 && plan.target.size > 0,
       calls: described,
       conflicts: plan.conflicts,
-      files: [...plan.target].map(([path, entry]) => ({ path, action: entry.oid === null ? 'deleted' as const : 'restored' as const }))
+      files: [...plan.target].map(([path, entry]) => ({ path, action: entry.oid === null ? 'deleted' as const : 'restored' as const })),
+      ...(preview === undefined ? {} : { preview })
     }
   }
 
@@ -786,6 +825,20 @@ async function openRepository(gitDir: string, create = true): Promise<Repository
 // content the Executor already holds is computable without spawning git.
 function blobId(hash: 'sha1' | 'sha256', bytes: Buffer): string {
   return createHash(hash).update(Buffer.concat([Buffer.from(`blob ${bytes.byteLength}\0`, 'utf8'), bytes])).digest('hex')
+}
+
+function previewText(bytes: Buffer | null): { readonly text: string; readonly binary: boolean; readonly truncated: boolean } {
+  if (bytes === null) return { text: '', binary: false, truncated: false }
+  const limit = 128 * 1024
+  const truncated = bytes.length > limit
+  if (bytes.includes(0)) return { text: '', binary: true, truncated }
+  try {
+    const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+    const text = decoder.decode(bytes)
+    return { text: truncated ? new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, limit), { stream: true }) : text, binary: false, truncated }
+  } catch {
+    return { text: '', binary: true, truncated }
+  }
 }
 
 async function currentOid(hash: 'sha1' | 'sha256', path: string): Promise<string | null> {
