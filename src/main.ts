@@ -209,7 +209,8 @@ server.addService(loaded.lens.executor.v1.Executor.service, {
     const digest = requestDigest(['editFile', strings(request.workspace_paths), string(request.path), string(request.operation),
       JSON.stringify([content ?? null, edits]), request.full_access === true])
     return history.once(string(request.workspace_id), string(request.call_id), digest, async () => {
-      const replayed = await history.replay(string(request.workspace_id), string(request.call_id), digest)
+      const replayed = await history.replay(string(request.workspace_id), string(request.call_id), digest,
+        (path) => files.canonical(strings(request.workspace_paths), path, request.full_access === true))
       if (replayed !== null) return replayed
       const target = await files.canonical(strings(request.workspace_paths), string(request.path), request.full_access === true)
       return history.serialize(target, async () => {
@@ -222,7 +223,8 @@ server.addService(loaded.lens.executor.v1.Executor.service, {
   patchFile: unary(async (request, signal) => {
     const digest = requestDigest(['patchFile', strings(request.workspace_paths), string(request.path), string(request.patch), request.full_access === true])
     return history.once(string(request.workspace_id), string(request.call_id), digest, async () => {
-      const replayed = await history.replay(string(request.workspace_id), string(request.call_id), digest)
+      const replayed = await history.replay(string(request.workspace_id), string(request.call_id), digest,
+        (path) => files.canonical(strings(request.workspace_paths), path, request.full_access === true))
       if (replayed !== null) return replayed
       const target = await files.canonical(strings(request.workspace_paths), string(request.path), request.full_access === true)
       return history.serialize(target, async () => {
@@ -235,7 +237,7 @@ server.addService(loaded.lens.executor.v1.Executor.service, {
   describeCallHistory: unary(async (request) => {
     const roots = strings(request.workspace_paths)
     const fullAccess = request.full_access === true
-    const outcome = await history.describe(string(request.workspace_id), strings(request.call_ids), (path) => files.target(roots, path, fullAccess))
+    const outcome = await history.describe(string(request.workspace_id), strings(request.call_ids), (path) => files.canonical(roots, path, fullAccess))
     return {
       revertable: outcome.revertable,
       calls: outcome.calls.map((entry) => ({ call_id: entry.callId, found: entry.found, status: entry.status, sequence: entry.sequence, paths: entry.paths })),
@@ -255,7 +257,7 @@ server.addService(loaded.lens.executor.v1.Executor.service, {
       strings(request.call_ids),
       string(request.call_id),
       request.force === true,
-      (path) => files.target(roots, path, fullAccess),
+      (path) => files.canonical(roots, path, fullAccess),
       () => { signal.throwIfAborted(); assertAuthorization() }
     )
     return {

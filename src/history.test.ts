@@ -2,13 +2,14 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import childProcess from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdtemp, mkdir, readFile, rm, unlink, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import fs from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { syncBuiltinESMExports } from 'node:module'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { FileHistory } from './history.ts'
+import { WorkspaceFiles } from './filesystem.ts'
 import { RequestError } from './request-error.ts'
 import { IdleMaintenance } from './idle-maintenance.ts'
 import { encodeBytes, encodeJson } from './storage-codec.ts'
@@ -26,6 +27,65 @@ async function setup(t: TestContext, maintenance?: IdleMaintenance) {
   const validate = (target: string) => { assert.equal(target, path); return Promise.resolve(target) }
   return { history, root, path, gitDir, git, prepare, validate }
 }
+
+test('history preview and revert validate prepared paths before reading current bytes', async t => {
+  const { history, path, prepare } = await setup(t)
+  await prepare('pending', Buffer.from('before'), Buffer.from('after'))
+  await writeFile(path, 'after')
+  const originalRead = fs.readFile
+  let unauthorizedReads = 0
+  const read = t.mock.method(fs, 'readFile', (...args: Parameters<typeof fs.readFile>) => {
+    if (args[0] === path) { unauthorizedReads += 1; throw new Error('unvalidated path was read') }
+    return originalRead(...args)
+  })
+  syncBuiltinESMExports()
+  try {
+    const rejectPath = () => Promise.reject(new Error('outside workspace'))
+    const preview = await history.describe('workspace', ['pending'], rejectPath)
+    assert.ok(preview.conflicts.some(conflict => conflict.reason === 'outside_workspace'))
+    const revert = await history.revert('workspace', ['pending'], 'revert', true, rejectPath)
+    assert.ok(revert.conflicts.some(conflict => conflict.reason === 'outside_workspace'))
+    await assert.rejects(history.replay('workspace', 'pending', 'pending', rejectPath), /outside workspace/u)
+    assert.equal(unauthorizedReads, 0)
+  } finally {
+    read.mock.restore(); syncBuiltinESMExports()
+  }
+})
+
+test('history rejects a recorded file replaced by an outside symlink', async t => {
+  const { history, root, path, prepare } = await setup(t)
+  const outside = join(dirname(root), 'outside.txt')
+  await writeFile(path, 'after')
+  await writeFile(outside, 'after')
+  const record = await prepare('committed', Buffer.from('before'), Buffer.from('after'))
+  await history.markCommitted(record)
+  await prepare('pending-link', Buffer.from('before'), Buffer.from('after'))
+  await unlink(path)
+  try { await symlink(outside, path, 'file') }
+  catch (error) {
+    if (process.platform === 'win32' && (error as NodeJS.ErrnoException).code === 'EPERM') { t.skip('File symlink creation is unavailable.'); return }
+    throw error
+  }
+  const files = new WorkspaceFiles(dirname(root))
+  const validate = (target: string) => files.canonical([root], target, false)
+  const preview = await history.describe('workspace', ['committed'], validate)
+  assert.equal(preview.revertable, false)
+  assert.ok(preview.conflicts.some(conflict => conflict.reason === 'outside_workspace'))
+  const reverted = await history.revert('workspace', ['committed'], 'revert', true, validate)
+  assert.ok(reverted.conflicts.some(conflict => conflict.reason === 'outside_workspace'))
+  assert.equal(await readFile(outside, 'utf8'), 'after')
+  await unlink(path)
+  const inside = join(root, 'other.txt')
+  await writeFile(inside, 'after')
+  await symlink(inside, path, 'file')
+  const insidePreview = await history.describe('workspace', ['committed'], validate)
+  assert.equal(insidePreview.revertable, false)
+  assert.ok(insidePreview.conflicts.some(conflict => conflict.reason === 'path_changed'))
+  const insideRevert = await history.revert('workspace', ['committed'], 'inside-revert', true, validate)
+  assert.ok(insideRevert.conflicts.some(conflict => conflict.reason === 'path_changed'))
+  await assert.rejects(history.replay('workspace', 'pending-link', 'pending-link', validate), /different path/u)
+  assert.equal(await readFile(inside, 'utf8'), 'after')
+})
 
 test('history stores native Git blobs and resolves prepared writes using original bytes, including deletion', async t => {
   const { history, path, git, prepare } = await setup(t)
@@ -46,12 +106,12 @@ test('history stores native Git blobs and resolves prepared writes using origina
   assert.equal((await history.describe('workspace', ['write'], target => Promise.resolve(target))).calls[0]?.status, 'ABORTED')
   assert.equal((await history.read('workspace', 'write'))?.status, 'PREPARED')
   await writeFile(path, after)
-  assert.deepEqual(await history.replay('workspace', 'write', 'write'), { ok: true })
+  assert.deepEqual(await history.replay('workspace', 'write', 'write', target => Promise.resolve(target)), { ok: true })
   assert.equal((await history.read('workspace', 'write'))?.status, 'COMMITTED')
-  await assert.rejects(history.replay('workspace', 'write', 'different'), /different arguments/u)
+  await assert.rejects(history.replay('workspace', 'write', 'different', target => Promise.resolve(target)), /different arguments/u)
   const deletion = await prepare('delete-file', after, null)
   await unlink(path)
-  assert.equal((await history.resolvePending(deletion)).status, 'COMMITTED')
+  assert.equal((await history.resolvePending(deletion, target => Promise.resolve(target))).status, 'COMMITTED')
 })
 
 test('revert shares describe simulation, preserves exact bytes and can itself be reverted', async t => {
@@ -84,7 +144,7 @@ test('unknown writes and force cannot bypass workspace validation', async t => {
   await writeFile(path, before)
   const record = await prepare('unknown', before, Buffer.from('after'))
   await writeFile(path, Buffer.from('external edit'))
-  assert.equal((await history.resolvePending(record)).status, 'UNKNOWN')
+  assert.equal((await history.resolvePending(record, target => Promise.resolve(target))).status, 'UNKNOWN')
   assert.equal((await history.describe('workspace', ['unknown'], validate)).conflicts[0]?.reason, 'unresolved')
   const denied = await history.revert('workspace', ['unknown'], 'denied', true, () => Promise.reject(new Error('outside')))
   assert.equal(denied.conflicts[0]?.reason, 'outside_workspace')
@@ -98,7 +158,7 @@ test('empty content stays distinct from an absent file through pending recovery 
   await prepare('create-empty', null, Buffer.alloc(0))
   assert.equal((await history.describe('workspace', ['create-empty'], validate)).calls[0]?.status, 'ABORTED')
   await writeFile(path, Buffer.alloc(0))
-  assert.deepEqual(await history.replay('workspace', 'create-empty', 'create-empty'), { ok: true })
+  assert.deepEqual(await history.replay('workspace', 'create-empty', 'create-empty', target => Promise.resolve(target)), { ok: true })
   await history.revert('workspace', ['create-empty'], 'remove-empty', false, validate)
   await assert.rejects(readFile(path), { code: 'ENOENT' })
   await history.revert('workspace', ['remove-empty'], 'restore-empty', false, validate)
@@ -140,7 +200,7 @@ test('native history rejects zstd version 2 before reading or mutating its recor
   const rejectFormat = /Unsupported file history storage format/u
   await assert.rejects(reopened.read('workspace', 'stored'), rejectFormat)
   await assert.rejects(reopened.readBlob('workspace', compressedOid), rejectFormat)
-  await assert.rejects(reopened.replay('workspace', 'stored', 'stored'), rejectFormat)
+  await assert.rejects(reopened.replay('workspace', 'stored', 'stored', target => Promise.resolve(target)), rejectFormat)
   await assert.rejects(reopened.describe('workspace', ['stored'], validate), rejectFormat)
   await assert.rejects(reopened.revert('workspace', ['stored'], 'revert', true, validate), rejectFormat)
   await assert.rejects(reopened.prepare('workspace', 'new', [{ absolutePath: path, rootPath: root, before: null, after: raw }]), rejectFormat)

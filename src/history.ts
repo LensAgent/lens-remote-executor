@@ -81,7 +81,8 @@ export interface RevertConflict {
   // state directory was replaced. Distinct from missing_record because the remedy is different.
   // outside_workspace: the recorded path is no longer inside the declared Workspace roots. Unlike
   // the others this is a containment failure, so `force` must never override it.
-  readonly reason: 'content_changed' | 'unresolved' | 'missing_record' | 'no_history' | 'outside_workspace'
+  // path_changed: the recorded path now resolves to a different file.
+  readonly reason: 'content_changed' | 'unresolved' | 'missing_record' | 'no_history' | 'outside_workspace' | 'path_changed'
 }
 
 export interface DescribedCall {
@@ -266,7 +267,7 @@ export class FileHistory {
   // This targets a sequential retry after a dropped response, which is the case that actually
   // happens. It does not try to deduplicate two genuinely concurrent requests carrying the same Call
   // id: those would need in-flight tracking, and Core dispatches a Call once.
-  async replay(workspaceId: string, callId: string, digest: string): Promise<ReplyValue | null> {
+  async replay(workspaceId: string, callId: string, digest: string, validate: (absolutePath: string) => Promise<string>): Promise<ReplyValue | null> {
     if (!await exists(this.#gitDir(workspaceId))) return null
     const stored = await this.read(workspaceId, callId)
     if (stored === null) return null
@@ -274,7 +275,7 @@ export class FileHistory {
     // A Call's arguments are immutable in Core, so the same id with a different digest is a bug or a
     // forged request, never a legitimate retry.
     if (stored.requestDigest !== digest) throw new RequestError(`Call ${callId} was already recorded with different arguments.`, 'conflict')
-    const resolved = await this.resolvePending(stored)
+    const resolved = await this.resolvePending(stored, validate)
     if (resolved.status === 'COMMITTED') return resolved.reply
     // The write never landed, so the retry should really happen.
     if (resolved.status === 'ABORTED') return null
@@ -351,22 +352,26 @@ export class FileHistory {
   // outcome is decidable by hashing what is on disk now: matching afterOid means the write landed,
   // matching beforeOid means it did not, anything else is genuinely unknown and stays unrevertable
   // unless the caller forces it. Never retried automatically.
-  resolvePending(record: ChangeRecord): Promise<ChangeRecord> {
-    return this.#withLock(record.workspaceId, () => this.#resolvePending(record))
+  resolvePending(record: ChangeRecord, validate: (absolutePath: string) => Promise<string>): Promise<ChangeRecord> {
+    return this.#withLock(record.workspaceId, async () => {
+      const paths = record.status === 'PREPARED' ? await Promise.all(record.files.map(file => historyPath(file.absolutePath, validate))) : []
+      return this.#resolvePending(record, paths)
+    })
   }
 
-  async #resolvePending(record: ChangeRecord): Promise<ChangeRecord> {
-    const resolved = await this.#statusOf(record)
+  async #resolvePending(record: ChangeRecord, paths: readonly string[]): Promise<ChangeRecord> {
+    const resolved = await this.#statusOf(record, paths)
     if (resolved.status !== record.status) await this.#restatus(record, resolved.status)
     return resolved
   }
 
   // The same judgement without writing it down, so describe() stays a pure read: it can be polled
   // by a UI without taking the Workspace lock or amending records. The next revert persists it.
-  async #statusOf(record: ChangeRecord): Promise<ChangeRecord> {
+  async #statusOf(record: ChangeRecord, paths: readonly string[]): Promise<ChangeRecord> {
     if (record.status !== 'PREPARED') return record
+    if (paths.length !== record.files.length) throw new Error('Prepared history paths were not validated.')
     const repository = await this.#repository(record.workspaceId)
-    const observed = await Promise.all(record.files.map((file) => currentOid(repository.hash, file.absolutePath)))
+    const observed = await Promise.all(paths.map(path => currentOid(repository.hash, path)))
     const after = record.files.every((file, index) => observed[index] === file.afterOid)
     const before = record.files.every((file, index) => observed[index] === file.beforeOid)
     return { ...record, status: after ? 'COMMITTED' : before ? 'ABORTED' : 'UNKNOWN' }
@@ -385,7 +390,7 @@ export class FileHistory {
         files: []
       }
     }
-    const plan = await this.#plan(workspaceId, callIds, validate, (record) => this.#statusOf(record))
+    const plan = await this.#plan(workspaceId, callIds, validate, (record, paths) => this.#statusOf(record, paths))
     const described = [
       ...plan.ordered.map((record) => ({
         callId: record.callId,
@@ -459,10 +464,10 @@ export class FileHistory {
     workspaceId: string,
     callIds: readonly string[],
     validate: (absolutePath: string) => Promise<string>,
-    resolve: (record: ChangeRecord) => Promise<ChangeRecord>
+    resolve: (record: ChangeRecord, paths: readonly string[]) => Promise<ChangeRecord>
   ): Promise<Plan> {
     const conflicts: RevertConflict[] = []
-    const records: ChangeRecord[] = []
+    const records: { record: ChangeRecord; paths: readonly { path: string | null; reason: 'outside_workspace' | 'path_changed' }[] }[] = []
     const missing: string[] = []
     for (const callId of callIds) {
       const stored = await this.read(workspaceId, callId)
@@ -471,25 +476,30 @@ export class FileHistory {
         conflicts.push({ callId, path: '', reason: 'missing_record' })
         continue
       }
-      records.push(await resolve(stored))
+      const paths = await Promise.all(stored.files.map(async file => {
+        try { return { path: await historyPath(file.absolutePath, validate), reason: 'outside_workspace' as const } }
+        catch (error) { return { path: null, reason: error instanceof RequestError && error.kind === 'conflict' ? 'path_changed' as const : 'outside_workspace' as const } }
+      }))
+      const safePaths = paths.flatMap(entry => entry.path === null ? [] : [entry.path])
+      const record = safePaths.length === paths.length ? await resolve(stored, safePaths) : stored
+      records.push({ record, paths })
     }
     const repository = await this.#repository(workspaceId)
-    const ordered = [...records].sort((left, right) => right.sequence - left.sequence)
+    const ordered = [...records].sort((left, right) => right.record.sequence - left.record.sequence)
     const expected = new Map<string, string | null>()
     const target = new Map<string, { readonly rootPath: string; readonly oid: string | null }>()
     const touched = new Map<string, readonly string[]>()
-    for (const record of ordered) {
-      for (const file of record.files) {
+    for (const { record, paths } of ordered) {
+      for (const [index, file] of record.files.entries()) {
         // Re-validated against the Workspace roots as they are now, not as they were when the
         // record was written, and the confirmed path is what gets written: WorkspaceFiles stays the
         // only path authority even though the path came out of the history store. A path that has
         // since fallen outside the Workspace is reported, not written and not thrown, so one drifted
         // record cannot fail the whole request.
-        let path: string
-        try {
-          path = await validate(file.absolutePath)
-        } catch {
-          conflicts.push({ callId: record.callId, path: file.absolutePath, reason: 'outside_workspace' })
+        const entry = paths[index]
+        const path = entry?.path
+        if (path === null || path === undefined) {
+          conflicts.push({ callId: record.callId, path: file.absolutePath, reason: entry?.reason ?? 'outside_workspace' })
           continue
         }
         if (!expected.has(path)) expected.set(path, await currentOid(repository.hash, path))
@@ -500,7 +510,7 @@ export class FileHistory {
         touched.set(record.callId, [...touched.get(record.callId) ?? [], path])
       }
     }
-    return { ordered, missing, target, touched, conflicts }
+    return { ordered: ordered.map(entry => entry.record), missing, target, touched, conflicts }
   }
 
   async #revert(
@@ -518,11 +528,10 @@ export class FileHistory {
       return { calls: [], conflicts: callIds.map((callId) => ({ callId, path: '', reason: 'no_history' as const })) }
     }
     const repository = await this.#repository(workspaceId)
-    const { ordered, target, touched, conflicts } = await this.#plan(workspaceId, callIds, validate, (record) => this.#resolvePending(record))
+    const { ordered, target, touched, conflicts } = await this.#plan(workspaceId, callIds, validate, (record, paths) => this.#resolvePending(record, paths))
     // `force` waives content_changed and unresolved -- both are "the file is not what we recorded",
-    // which is the user's call to override. It never waives outside_workspace: that is the Workspace
-    // containment boundary, and force is not a bypass for it.
-    const blocked = conflicts.some((entry) => entry.reason === 'outside_workspace')
+    // which is the user's call to override. It never waives containment or a changed target path.
+    const blocked = conflicts.some((entry) => entry.reason === 'outside_workspace' || entry.reason === 'path_changed')
     if (blocked || (conflicts.length > 0 && !force)) return { calls: [], conflicts }
     if (target.size === 0) return { calls: [], conflicts }
     // Self-check on the invariant above: the lock set was computed before the Workspace lock, so a
@@ -553,7 +562,10 @@ export class FileHistory {
       // under the existing Workspace lock; taking resolvePending's lock here
       // would deadlock. If observation or persistence fails, leave the last
       // durable record available for recovery and preserve the write failure.
-      try { await this.#resolvePending(record) } catch { /* The original write error takes precedence. */ }
+      try {
+        const paths = await Promise.all(record.files.map(file => historyPath(file.absolutePath, validate)))
+        await this.#resolvePending(record, paths)
+      } catch { /* The original write error takes precedence. */ }
       throw error
     }
     await this.#restatus(record, 'COMMITTED')
@@ -789,6 +801,12 @@ function entry(marks: ReadonlyMap<string, number>, oid: string): string {
 // Case folded wherever the filesystem is case-insensitive, so two spellings of one file share a lock.
 function pathKey(path: string): string {
   return process.platform === 'linux' ? path : path.toLowerCase()
+}
+
+async function historyPath(path: string, validate: (absolutePath: string) => Promise<string>): Promise<string> {
+  const resolved = await validate(path)
+  if (pathKey(resolved) !== pathKey(path)) throw new RequestError('A recorded file now resolves to a different path.', 'conflict')
+  return resolved
 }
 
 function reference(callId: string): string {
