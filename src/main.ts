@@ -30,6 +30,7 @@ import { RequestError } from './request-error.js'
 import { FileHistory, type ReplyValue } from './history.js'
 import { runProcess, processEnvironment } from './execution/process.js'
 import { commandLimits } from './execution/limits.js'
+import { discoverShells, shellInvocation } from './execution/shells.js'
 import { drainServer } from './shutdown.js'
 
 type ObjectValue = Readonly<Record<string, unknown>>
@@ -278,6 +279,10 @@ server.addService(loaded.lens.executor.v1.Executor.service, {
     return { relative_path: result.path, entries: result.entries.map((entry) => ({ name: entry.name, is_directory: entry.isDirectory })) }
   }),
   runCommand: unary(async (request, signal) => processResponse(await command(request, signal))),
+  listShells: unary(async (request, signal) => {
+    await files.validateRoots(strings(request.workspace_paths))
+    return discoverShells(signal)
+  }),
   listAllowedParent: unary(async (request) => {
     const result = await files.browseParent(optionalString(request.path) ?? '.')
     return { allowed_parent_dir: result.parent, relative_path: result.path, entries: result.entries.filter((entry) => entry.isDirectory).map((entry) => ({ name: entry.name, is_directory: true })) }
@@ -616,9 +621,19 @@ async function command(request: ObjectValue, signal: AbortSignal): ReturnType<ty
   const roots = (await files.validateRoots(strings(request.workspace_paths))).paths
   const fullAccess = request.full_access === true
   const cwd = await files.existing(roots, optionalString(request.cwd) ?? '.', fullAccess)
-  const args = strings(request.args)
+  let executable = string(request.command)
+  let args = strings(request.args)
+  const shellId = optionalString(request.shell_id)
+  if (shellId !== undefined) {
+    if (args.length !== 0) throw new RequestError('Shell scripts cannot be combined with separate command arguments.')
+    const selected = await shellInvocation(shellId, executable, signal)
+    executable = selected.command
+    args = selected.args
+  }
+  signal.throwIfAborted()
+  assertAuthorization()
   return runProcess(
-    string(request.command),
+    executable,
     args,
     cwd,
     limits.timeoutMs,

@@ -25,6 +25,7 @@ service Executor {
   rpc Grep(GrepRequest) returns (GrepResponse);
   rpc BrowseProject(BrowseProjectRequest) returns (BrowseProjectResponse);
   rpc RunCommand(RunCommandRequest) returns (RunCommandResponse);
+  rpc ListShells(ListShellsRequest) returns (ListShellsResponse);
   rpc ListAllowedParent(ListAllowedParentRequest) returns (ListAllowedParentResponse);
   rpc ValidateWorkspacePaths(ValidateWorkspacePathsRequest) returns (ValidateWorkspacePathsResponse);
   rpc OpenInFileManager(OpenInFileManagerRequest) returns (OpenInFileManagerResponse);
@@ -380,6 +381,21 @@ message RunCommandRequest {
   int32 timeout_ms = 6;
   int32 output_limit_bytes = 7;
   bool full_access = 8;
+  string shell_id = 9;
+}
+message ListShellsRequest {
+  repeated string workspace_paths = 1;
+  string workspace_id = 2;
+  string project_id = 3;
+}
+message ShellPreset {
+  string id = 1;
+  string kind = 2;
+  string executable = 3;
+}
+message ListShellsResponse {
+  repeated ShellPreset shells = 1;
+  bool truncated = 2;
 }
 message RunCommandResponse {
   int32 exit_code = 1;
