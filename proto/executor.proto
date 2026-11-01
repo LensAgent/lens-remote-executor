@@ -26,6 +26,7 @@ service Executor {
   rpc BrowseProject(BrowseProjectRequest) returns (BrowseProjectResponse);
   rpc RunCommand(RunCommandRequest) returns (RunCommandResponse);
   rpc ListShells(ListShellsRequest) returns (ListShellsResponse);
+  rpc CreateWorktree(CreateWorktreeRequest) returns (CreateWorktreeResponse);
   rpc ListAllowedParent(ListAllowedParentRequest) returns (ListAllowedParentResponse);
   rpc ValidateWorkspacePaths(ValidateWorkspacePathsRequest) returns (ValidateWorkspacePathsResponse);
   rpc OpenInFileManager(OpenInFileManagerRequest) returns (OpenInFileManagerResponse);
@@ -402,6 +403,16 @@ message ShellPreset {
 message ListShellsResponse {
   repeated ShellPreset shells = 1;
   bool truncated = 2;
+}
+message CreateWorktreeRequest {
+  repeated string workspace_paths = 1;
+  string target_name = 2;
+  string branch = 3;
+}
+message CreateWorktreeResponse {
+  string path = 1;
+  string branch = 2;
+  string commit = 3;
 }
 message RunCommandResponse {
   int32 exit_code = 1;

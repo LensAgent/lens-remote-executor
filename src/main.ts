@@ -31,6 +31,7 @@ import { FileHistory, type ReplyValue } from './history.js'
 import { runProcess, processEnvironment } from './execution/process.js'
 import { commandLimits } from './execution/limits.js'
 import { discoverShells, shellInvocation } from './execution/shells.js'
+import { createWorktree } from './execution/worktrees.js'
 import { drainServer } from './shutdown.js'
 
 type ObjectValue = Readonly<Record<string, unknown>>
@@ -283,6 +284,7 @@ server.addService(loaded.lens.executor.v1.Executor.service, {
     await files.validateRoots(strings(request.workspace_paths))
     return discoverShells(signal)
   }),
+  createWorktree: unary(async (request, signal) => createWorktree(files, strings(request.workspace_paths), string(request.target_name), string(request.branch), signal, assertAuthorization)),
   listAllowedParent: unary(async (request) => {
     const result = await files.browseParent(optionalString(request.path) ?? '.')
     return { allowed_parent_dir: result.parent, relative_path: result.path, entries: result.entries.filter((entry) => entry.isDirectory).map((entry) => ({ name: entry.name, is_directory: true })) }
@@ -449,7 +451,7 @@ function unary(handler: (request: ObjectValue, signal: AbortSignal, clientId?: s
       call.once('cancelled', cancel)
       if (call.cancelled) cancel()
       const method = call.getPath().split('/').at(-1) ?? ''
-      if (method === 'RunCommand' || method === 'ChooseWorkspaceFolder') commandControllers.add(controller)
+      if (method === 'RunCommand' || method === 'CreateWorktree' || method === 'ChooseWorkspaceFolder') commandControllers.add(controller)
       let release: (() => void) | undefined
       try {
         requireAcceptingWork()
