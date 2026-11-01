@@ -2,6 +2,7 @@ import { RequestError, requestPathFailure } from './request-error.js'
 import { randomUUID } from 'node:crypto'
 import { chmod, link, lstat, mkdir, open, readdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
+import ignore from 'ignore'
 import { containsDirectory, DirectoryPolicyError, requireDirectoryPermissions, type DirectoryGrant, type DirectoryPermission } from './directory-policy.js'
 import { checkTextSize, contextualPatch, fileError, fileTextLimit, literalEdits, type FileEdit } from './file-edits.js'
 
@@ -17,6 +18,15 @@ export class ResourceBoundaryError extends Error {
 export interface WalkedFile {
   readonly absolutePath: string
   readonly relativePath: string
+}
+
+export type IgnoreStatus = 'applied' | 'not_applicable' | 'explicit_file' | 'disabled'
+interface IgnoreLayer { readonly directory: string; readonly matcher: ReturnType<typeof ignore> }
+interface WalkOptions {
+  readonly respectIgnore?: boolean
+  readonly signal?: AbortSignal
+  readonly onIgnoreStatus?: (status: IgnoreStatus) => void
+  readonly onIgnoredPath?: () => void
 }
 
 export interface PlannedChange {
@@ -265,20 +275,71 @@ export class WorkspaceFiles {
     return { parent, path: relative(parent, target).replaceAll(sep, '/'), entries: await entries(target) }
   }
 
-  async *walk(paths: readonly string[], path: string, includeHidden: boolean, fullAccess: boolean): AsyncGenerator<WalkedFile> {
+  async *walk(paths: readonly string[], path: string, includeHidden: boolean, fullAccess: boolean, options: WalkOptions = {}): AsyncGenerator<WalkedFile> {
     const roots = fullAccess && isAbsolute(path) ? [resolve(path)] : (await this.validateRoots(paths)).paths
     const selected = !fullAccess && isAbsolute(path) ? roots.filter((root) => inside(root, resolve(path))) : roots
     if (selected.length === 0) throw new ResourceBoundaryError('Path escapes the Workspace.')
     for (const root of selected) {
+      options.signal?.throwIfAborted()
       const start = await this.existing([root], path || '.', fullAccess)
       if (!fullAccess && !inside(root, start)) continue
-      for await (const file of walk(root, start, includeHidden)) {
-        const canonical = await realpath(file.absolutePath)
-        if (this.#isProtected(canonical)) continue
-        this.checkPermissions(canonical)
-        yield file
+      const info = await stat(start)
+      if (info.isFile()) {
+        options.onIgnoreStatus?.('explicit_file')
+        yield { absolutePath: start, relativePath: relative(root, start).replaceAll(sep, '/') }
+        continue
       }
+      if (!info.isDirectory()) throw new RequestError('Search path must be a file or directory.')
+      this.checkPermissions(root)
+      const status: IgnoreStatus = options.respectIgnore !== true ? 'disabled' : await gitRoot(root) ? 'applied' : 'not_applicable'
+      options.onIgnoreStatus?.(status)
+      let layers: readonly IgnoreLayer[] = []
+      let current = root
+      let ignored = false
+      if (status === 'applied') {
+        for (const part of relative(root, start).split(sep).filter(Boolean)) {
+          layers = await this.#ignoreLayer(root, current, layers, options.signal)
+          const next = resolve(current, part)
+          if (isIgnored(layers, next, true)) { ignored = true; options.onIgnoredPath?.(); break }
+          current = next
+        }
+      }
+      if (!ignored) yield* this.#walkDirectory(root, start, includeHidden, status === 'applied', layers, options.signal)
     }
+  }
+
+  async *#walkDirectory(root: string, directory: string, includeHidden: boolean, respectIgnore: boolean,
+    layers: readonly IgnoreLayer[], signal?: AbortSignal): AsyncGenerator<WalkedFile> {
+    signal?.throwIfAborted()
+    this.checkPermissions(directory)
+    const active = respectIgnore ? await this.#ignoreLayer(root, directory, layers, signal) : layers
+    for (const entry of (await readdir(directory, { withFileTypes: true })).sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0)) {
+      signal?.throwIfAborted()
+      if ((!includeHidden && entry.name.startsWith('.')) || entry.isSymbolicLink()) continue
+      if (!entry.isDirectory() && !entry.isFile()) continue
+      const child = resolve(directory, entry.name)
+      if (respectIgnore && isIgnored(active, child, entry.isDirectory())) continue
+      const canonical = await realpath(child)
+      if (!inside(root, canonical)) throw new ResourceBoundaryError('Path escapes the Workspace.')
+      if (this.#isProtected(canonical)) continue
+      this.checkPermissions(canonical)
+      if (entry.isDirectory()) yield* this.#walkDirectory(root, canonical, includeHidden, respectIgnore, active, signal)
+      else yield { absolutePath: canonical, relativePath: relative(root, canonical).replaceAll(sep, '/') }
+    }
+  }
+
+  async #ignoreLayer(root: string, directory: string, layers: readonly IgnoreLayer[], signal?: AbortSignal): Promise<readonly IgnoreLayer[]> {
+    signal?.throwIfAborted()
+    this.checkPermissions(directory)
+    const path = resolve(directory, '.gitignore')
+    let info
+    try { info = await lstat(path) } catch (error) { if (missing(error)) return layers; throw error }
+    if (!info.isFile()) return layers
+    const canonical = await this.existing([root], path, false, false)
+    this.checkPermissions(canonical, ['read'])
+    const content = await this.read([root], canonical, false, 1048576, { textOnly: true, ...(signal === undefined ? {} : { signal }) })
+    if (content.truncated) throw new RequestError('.gitignore exceeds the 1 MiB limit.')
+    return [...layers, { directory, matcher: ignore({ ignorecase: false }).add(content.content) }]
   }
 
   checkPermissions(path: string, permissions = this.requiredPermissions): void {
@@ -351,18 +412,22 @@ async function entries(path: string): Promise<readonly FileEntry[]> {
     .sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0)
 }
 
-async function* walk(root: string, path: string, includeHidden: boolean): AsyncGenerator<WalkedFile> {
-  const info = await stat(path)
-  if (info.isFile()) {
-    yield { absolutePath: path, relativePath: relative(root, path).replaceAll(sep, '/') }
-    return
+async function gitRoot(root: string): Promise<boolean> {
+  try {
+    const marker = await lstat(resolve(root, '.git'))
+    return marker.isDirectory() || marker.isFile()
+  } catch (error) { if (missing(error)) return false; throw error }
+}
+
+function isIgnored(layers: readonly IgnoreLayer[], path: string, directory: boolean): boolean {
+  let ignored = false
+  for (const layer of layers) {
+    const name = relative(layer.directory, path).replaceAll(sep, '/') + (directory ? '/' : '')
+    const result = layer.matcher.test(name)
+    if (result.ignored) ignored = true
+    else if (result.unignored) ignored = false
   }
-  for (const entry of (await readdir(path, { withFileTypes: true })).sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0)) {
-    if ((!includeHidden && entry.name.startsWith('.')) || entry.isSymbolicLink()) continue
-    const child = resolve(path, entry.name)
-    if (entry.isDirectory()) yield* walk(root, child, includeHidden)
-    else if (entry.isFile()) yield { absolutePath: child, relativePath: relative(root, child).replaceAll(sep, '/') }
-  }
+  return ignored
 }
 
 function resolvePath(roots: readonly string[], path: string): string {

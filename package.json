@@ -17,7 +17,7 @@
   "lens": {
     "component": "lens-executor",
     "protocols": {
-      "core-executor-rpc": 15
+      "core-executor-rpc": 16
     }
   },
   "files": [
@@ -43,6 +43,7 @@
   "dependencies": {
     "@grpc/grpc-js": "1.14.4",
     "@grpc/proto-loader": "0.8.1",
+    "ignore": "7.0.6",
     "pdfjs-dist": "6.4.299"
   },
   "devDependencies": {

@@ -15,7 +15,7 @@ import { queryAudit, AuditQueryError } from './audit-query.js'
 import { loopbackPeer } from './access-policy.js'
 import { ExecutorAccess, claimedClient, metadataText, type ClaimedClient, type PairRecord } from './authorization.js'
 import { ExecutionGrants, type ExecutionGrant } from './execution-grants.js'
-import { WorkspaceFiles, ResourceBoundaryError, writeAtomic, resolveProtectedResources, type PlannedChange } from './filesystem.js'
+import { WorkspaceFiles, ResourceBoundaryError, writeAtomic, resolveProtectedResources, type IgnoreStatus, type PlannedChange } from './filesystem.js'
 import { EvidenceStore } from './evidence.js'
 import { IdleMaintenance } from './idle-maintenance.js'
 import { BusinessPolicyError, enforceBusinessPolicy, pathsOverlap } from './business-policy.js'
@@ -579,7 +579,11 @@ async function glob(request: ObjectValue, signal: AbortSignal): Promise<ObjectVa
   const maximum = range(request.max_results, 1000, 1, 10000)
   const matches: string[] = []
   let truncated = false
-  for await (const file of files.walk(strings(request.workspace_paths), optionalString(request.path) ?? '.', request.include_hidden === true, request.full_access === true)) {
+  const statuses = new Set<IgnoreStatus>()
+  let ignoredPath = false
+  for await (const file of files.walk(strings(request.workspace_paths), optionalString(request.path) ?? '.', request.include_hidden === true, request.full_access === true, {
+    respectIgnore: request.include_ignored !== true, signal, onIgnoreStatus: status => statuses.add(status), onIgnoredPath: () => { ignoredPath = true }
+  })) {
     if (signal.aborted) throw signal.reason
     if (!matcher.test(file.relativePath)) continue
     if (matches.length === maximum) {
@@ -588,7 +592,7 @@ async function glob(request: ObjectValue, signal: AbortSignal): Promise<ObjectVa
     }
     matches.push(file.absolutePath)
   }
-  return { matches, count: matches.length, truncated }
+  return { matches, count: matches.length, truncated, gitignore_status: ignoreStatus(statuses), gitignore_path_ignored: ignoredPath }
 }
 
 async function grep(request: ObjectValue, signal: AbortSignal): Promise<ObjectValue> {
@@ -598,7 +602,11 @@ async function grep(request: ObjectValue, signal: AbortSignal): Promise<ObjectVa
   const maxBytes = range(request.max_bytes_per_file, 1048576, 4, 10485760)
   const matches: ObjectValue[] = []
   let truncated = false
-  for await (const file of files.walk(strings(request.workspace_paths), optionalString(request.path) ?? '.', request.include_hidden === true, request.full_access === true)) {
+  const statuses = new Set<IgnoreStatus>()
+  let ignoredPath = false
+  for await (const file of files.walk(strings(request.workspace_paths), optionalString(request.path) ?? '.', request.include_hidden === true, request.full_access === true, {
+    respectIgnore: request.include_ignored !== true, signal, onIgnoreStatus: status => statuses.add(status), onIgnoredPath: () => { ignoredPath = true }
+  })) {
     if (signal.aborted) throw signal.reason
     if (fileMatcher !== null && !fileMatcher.test(file.relativePath)) continue
     const content = await files.read(strings(request.workspace_paths), file.absolutePath, request.full_access === true, maxBytes, { signal })
@@ -608,12 +616,16 @@ async function grep(request: ObjectValue, signal: AbortSignal): Promise<ObjectVa
       expression.lastIndex = 0
       if (!expression.test(line)) continue
       if (matches.length === maximum) {
-        return { matches, count: matches.length, truncated: true }
+        return { matches, count: matches.length, truncated: true, gitignore_status: ignoreStatus(statuses), gitignore_path_ignored: ignoredPath }
       }
       matches.push({ path: file.absolutePath, line: index + 1, text: line })
     }
   }
-  return { matches, count: matches.length, truncated }
+  return { matches, count: matches.length, truncated, gitignore_status: ignoreStatus(statuses), gitignore_path_ignored: ignoredPath }
+}
+
+function ignoreStatus(statuses: ReadonlySet<IgnoreStatus>): string {
+  return statuses.size > 1 ? 'mixed' : statuses.values().next().value ?? 'not_checked'
 }
 
 async function command(request: ObjectValue, signal: AbortSignal): ReturnType<typeof runProcess> {
