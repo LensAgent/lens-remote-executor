@@ -1,6 +1,6 @@
 import { constants } from 'node:fs'
 import { access, lstat, realpath, stat } from 'node:fs/promises'
-import { delimiter, isAbsolute, join } from 'node:path'
+import { delimiter, isAbsolute, join, resolve } from 'node:path'
 import type { WorkspaceFiles } from '../filesystem.js'
 import { RequestError } from '../request-error.js'
 import { processEnvironment, runProcess, type ProcessResult } from './process.js'
@@ -55,6 +55,47 @@ export async function createWorktree(files: WorkspaceFiles, paths: readonly stri
     throw new RequestError('Git created a Worktree but its state could not be verified.', 'failed_precondition')
   }
   return { path: actual, branch, commit }
+}
+
+export async function getWorktreeStatus(files: WorkspaceFiles, paths: readonly string[], path: string,
+  signal: AbortSignal, authorize: () => void): Promise<{ readonly path: string; readonly branch: string; readonly commit: string; readonly detached: boolean; readonly locked: boolean; readonly has_changes: boolean }> {
+  if (paths.length !== 2) throw new RequestError('A source and destination Workspace root are required.')
+  const roots = (await files.validateRoots(paths)).paths
+  const source = roots[0], destination = roots[1]
+  if (source === undefined || destination === undefined) throw new RequestError('A source and destination Workspace root are required.')
+  const actual = await files.existing([destination], path, false)
+  if (pathIdentity(actual) !== pathIdentity(path)) throw new RequestError('The registered Worktree path has changed.', 'failed_precondition')
+  const git = await findGit(signal)
+  const run = async (cwd: string, args: readonly string[]): Promise<ProcessResult> => {
+    signal.throwIfAborted()
+    authorize()
+    const result = await runProcess(git, ['--no-optional-locks', '-c', `core.hooksPath=${process.platform === 'win32' ? 'NUL' : '/dev/null'}`,
+      '-c', 'core.fsmonitor=false', '-C', cwd, ...args], cwd, 30000, 2 * 1024 * 1024, signal)
+    if (result.exitCode !== 0 || result.startError !== null || result.timedOut || result.cancelled || result.totalTruncated) {
+      throw new RequestError('Git could not determine the complete Worktree status.', 'failed_precondition')
+    }
+    return result
+  }
+  const listed = await run(source, ['worktree', 'list', '--porcelain', '-z'])
+  const entry = listed.stdout.split('\0\0').map(group => group.split('\0')).find(fields => {
+    const first = fields[0]
+    return first?.startsWith('worktree ') === true && pathIdentity(first.slice('worktree '.length)) === pathIdentity(actual)
+  })
+  if (entry === undefined) throw new RequestError('The directory is not registered as a Worktree of the source repository.', 'failed_precondition')
+  const commit = entry.find(field => field.startsWith('HEAD '))?.slice(5) ?? ''
+  const reference = entry.find(field => field.startsWith('branch refs/heads/'))
+  const detached = entry.includes('detached')
+  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(commit) || (reference === undefined && !detached)) {
+    throw new RequestError('Git returned an incomplete Worktree identity.', 'failed_precondition')
+  }
+  const status = await run(actual, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=matching'])
+  return { path: actual, branch: reference?.slice('branch refs/heads/'.length) ?? '', commit, detached,
+    locked: entry.some(field => field === 'locked' || field.startsWith('locked ')), has_changes: status.stdout.length > 0 }
+}
+
+function pathIdentity(path: string): string {
+  const value = resolve(path)
+  return process.platform === 'win32' ? value.toLowerCase() : value
 }
 
 async function findGit(signal: AbortSignal): Promise<string> {
