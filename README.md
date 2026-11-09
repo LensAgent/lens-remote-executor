@@ -126,7 +126,7 @@ Shutdown  -> { status: "stopping", ... }，随后进程退出
 
 ## 许可证
 
-本项目使用 [MIT License](./LICENSE)。
+本项目使用 [Apache License 2.0](./LICENSE)。
 
 ## 持久化载荷格式
 
