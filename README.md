@@ -126,7 +126,7 @@ Shutdown  -> { status: "stopping", ... }，随后进程退出
 
 ## 许可证
 
-本项目使用 [Apache License 2.0](./LICENSE)。
+本项目使用 [Apache License 2.0](./LICENSE)，版权归 LensAgent 所有，详见 [NOTICE](./NOTICE)。
 
 ## 持久化载荷格式
 
