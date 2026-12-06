@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, open, readdir } from 'node:fs/promises'
+import { mkdir, open, readdir, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { coolStoredObject, rawObject, readStoredObject } from './stored-object.js'
 import type { IdleMaintenance } from './idle-maintenance.js'
@@ -29,12 +29,11 @@ export class EvidenceStore {
       ...range, evidence_id: id, content_sha256: createHash('sha256').update(bytes).digest('hex'), returned_bytes: bytes.byteLength
     }
     await this.initialize()
-    // Never overwrite an existing object. A failed metadata write leaves an unreferenced snapshot,
-    // not an apparently valid receipt or a response released without evidence.
     const payloadPath = join(this.directory, `${id}.blob`)
     const receiptPath = join(this.directory, `${id}.receipt.blob`)
     await persist(payloadPath, rawObject(bytes))
-    await persist(receiptPath, rawObject(Buffer.from(JSON.stringify(receipt), 'utf8')))
+    try { await persist(receiptPath, rawObject(Buffer.from(JSON.stringify(receipt), 'utf8'))) }
+    catch (error) { await unlink(payloadPath); throw error }
     this.#track(payloadPath)
     this.#track(receiptPath)
     return receipt
@@ -75,6 +74,8 @@ export class EvidenceStore {
 
 async function persist(path: string, bytes: Uint8Array): Promise<void> {
   const file = await open(path, 'wx', 0o600)
-  try { await file.writeFile(bytes); await file.sync() }
-  finally { await file.close() }
+  try {
+    try { await file.writeFile(bytes); await file.sync() }
+    finally { await file.close() }
+  } catch (error) { await unlink(path); throw error }
 }

@@ -30,6 +30,21 @@ test('zstd payloads preserve binary bytes and reject legacy, unchecked, corrupt 
   assert.throws(() => decodeBytes(compressed))
 })
 
+test('failed evidence receipt creation removes the unpublished payload', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'lens-evidence-failure-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const evidence = new EvidenceStore(directory)
+  const original = fs.open
+  try {
+    fs.open = (path, flags, mode) => String(path).endsWith('.receipt.blob')
+      ? Promise.reject(new Error('receipt unavailable')) : original(path, flags, mode)
+    syncBuiltinESMExports()
+    await assert.rejects(evidence.capture(Buffer.from('sample'), { scope: 'returned_text', offset: 0,
+      next_offset: 6, source_size_bytes: 6, complete: true }), /receipt unavailable/)
+  } finally { fs.open = original; syncBuiltinESMExports() }
+  assert.deepEqual(await readdir(directory), [])
+})
+
 test('evidence stores hot payload and receipt with original identity, and rejects old stores untouched', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'lens-evidence-'))
   t.after(() => rm(directory, { recursive: true, force: true }))
