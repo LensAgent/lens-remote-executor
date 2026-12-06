@@ -606,6 +606,8 @@ async function grep(request: ObjectValue, signal: AbortSignal): Promise<ObjectVa
   const maximum = range(request.max_results, 1000, 1, 10000)
   const maxBytes = range(request.max_bytes_per_file, 1048576, 4, 10485760)
   const matches: ObjectValue[] = []
+  // Reserve the response fields and conservatively include protobuf tags and varints per match.
+  let remainingBytes = maxMessageBytes - 256
   let truncated = false
   const statuses = new Set<IgnoreStatus>()
   let ignoredPath = false
@@ -620,9 +622,11 @@ async function grep(request: ObjectValue, signal: AbortSignal): Promise<ObjectVa
     for (const [index, line] of content.content.split(/\r?\n/u).entries()) {
       expression.lastIndex = 0
       if (!expression.test(line)) continue
-      if (matches.length === maximum) {
+      const matchBytes = Buffer.byteLength(file.absolutePath) + Buffer.byteLength(line) + 32
+      if (matches.length === maximum || matchBytes > remainingBytes) {
         return { matches, count: matches.length, truncated: true, gitignore_status: ignoreStatus(statuses), gitignore_path_ignored: ignoredPath }
       }
+      remainingBytes -= matchBytes
       matches.push({ path: file.absolutePath, line: index + 1, text: line })
     }
   }
