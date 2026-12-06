@@ -497,13 +497,31 @@ async function editableBytes(target: string, path: string): Promise<Buffer> {
   } finally { await handle.close() }
 }
 
+interface DirectoryListing {
+  path: string
+  nulDelimited: boolean
+  names: ReadonlySet<string>
+  bytes: Buffer
+  digest: string | undefined
+}
+
+// Keep one bounded listing for consecutive pages. Re-enumerate names and types so a
+// rename cannot be hidden by a coarse directory mtime or a missed watcher event.
+let previousListing: DirectoryListing | undefined
+
 async function readDirectory(path: string, offset: number, startLine: number, maxLines: number, maxBytes: number,
   nulDelimited: boolean, expectedDigest?: string, signal?: AbortSignal) {
   signal?.throwIfAborted()
-  const names = (await readdir(path, { withFileTypes: true })).map(entry => entry.name + (entry.isDirectory() ? '/' : '')).sort()
-  const terminator = nulDelimited ? '\0' : '\n'
-  const bytes = Buffer.from(names.map(name => `${name}${terminator}`).join(''))
-  const directoryDigest = nulDelimited ? createHash('sha256').update(bytes).digest('hex') : undefined
+  const names = (await readdir(path, { withFileTypes: true })).map(entry => entry.name + (entry.isDirectory() ? '/' : ''))
+  let listing = previousListing
+  if (!listing || listing.path !== path || listing.nulDelimited !== nulDelimited || listing.names.size !== names.length
+    || !names.every(listing.names.has, listing.names)) {
+    const terminator = nulDelimited ? '\0' : '\n'
+    const bytes = Buffer.from(names.length ? names.sort().join(terminator) + terminator : '')
+    listing = { path, nulDelimited, names: new Set(names), bytes, digest: nulDelimited ? createHash('sha256').update(bytes).digest('hex') : undefined }
+    previousListing = bytes.length <= 8 * 1024 * 1024 && names.length <= 65536 ? listing : undefined
+  }
+  const { bytes, digest: directoryDigest } = listing
   if (expectedDigest !== undefined && expectedDigest !== directoryDigest) throw new RequestError('Directory contents changed; restart the listing.', 'conflict')
   signal?.throwIfAborted()
   if (offset > bytes.length) throw new RequestError('offset is beyond the end of the directory listing.')
