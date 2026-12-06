@@ -1,13 +1,30 @@
 import { createHash } from 'node:crypto'
 import { readdir, open, lstat } from 'node:fs/promises'
 import { join } from 'node:path'
-import { CompressedLogError, readCompressedLogLines } from './compressed-log.js'
+import { CompressedLogError, readCompressedLogLines, type LogPosition } from './compressed-log.js'
 
 export class AuditQueryError extends Error {
   constructor(readonly reason: 'invalid_cursor' | 'stale_cursor' | 'integrity' | 'limit' | 'unavailable') {
     super(`Audit query failed: ${reason}.`)
   }
 }
+
+interface ResumePoint {
+  name: string
+  position: LogPosition
+  previous: string | null
+  sequence: number
+  segment: string | undefined
+}
+
+interface Continuation {
+  scope: string
+  cursor: string
+  segments: Map<string, { stamp: string; incomplete: boolean }>
+  resume: ResumePoint
+}
+
+let continuation: Continuation | undefined
 
 /** Metadata-only, caller-scoped query. Pairing remains a declared device identity, not an employee. */
 export async function queryAudit(directory: string, clientId: string, projectId: string, taskId: string, limit: number, cursor: string, touch?: (path: string) => void) {
@@ -22,7 +39,8 @@ export async function queryAudit(directory: string, clientId: string, projectId:
   try {
     const entries = await readdir(directory)
     if (entries.some(name => name.endsWith('.jsonl'))) throw new AuditQueryError('integrity')
-    const names = entries.filter(name => name.endsWith('.zlog'))
+    const available = new Set(entries)
+    const names = entries.filter(name => name.endsWith('.zlog') && (!name.endsWith('.active.zlog') || !available.has(name.replace(/\.active\.zlog$/u, '.zlog'))))
       .map(name => ({ name, segmentName: name.replace(/\.active\.zlog$/u, '.zlog') }))
       .sort((left, right) => left.segmentName < right.segmentName ? -1 : left.segmentName > right.segmentName ? 1 : 0)
     const items: string[] = []
@@ -30,6 +48,10 @@ export async function queryAudit(directory: string, clientId: string, projectId:
     let lastKey = ''
     let hasMore = false
     let cursorFound = after === ''
+    const scope = JSON.stringify([directory, clientId, projectId, taskId])
+    const prior = continuation?.scope === scope && continuation.cursor === after ? continuation : undefined
+    const segments: Continuation['segments'] = new Map()
+    let resume: ResumePoint | undefined
     let incompleteTail = false
     for (const { name, segmentName } of names) {
       touch?.(join(directory, segmentName))
@@ -41,15 +63,27 @@ export async function queryAudit(directory: string, clientId: string, projectId:
         return openAuditFile(join(directory, segmentName))
       })
       try {
-        let previous: string | null = null
-        let sequence = 0
-        let segment: string | undefined
-        const lines = readCompressedLogLines(file, 32 * 1024 * 1024)
+        const stamp = await fileStamp(file)
+        const old = prior?.segments.get(name)
+        const verified = old?.stamp === stamp
+        if (verified && after.startsWith(segmentName + ':')) cursorFound = true
+        if (verified && prior && (segmentName < prior.resume.name || hasMore)) {
+          segments.set(name, old)
+          incompleteTail ||= old.incomplete
+          continue
+        }
+        const start = verified && prior?.resume.name === segmentName ? prior.resume : undefined
+        let previous: string | null = start?.previous ?? null
+        let sequence = start?.sequence ?? 0
+        let segment = start?.segment
+        let point: LogPosition = { block: 8, offset: 0 }
+        let incomplete = false
+        const lines = readCompressedLogLines(file, 32 * 1024 * 1024, start?.position, pos => { point = pos })
         for (;;) {
           const next = await lines.next()
           if (next.done) {
             if (next.value && !active) throw new AuditQueryError('integrity')
-            incompleteTail ||= next.value
+            incomplete = next.value
             break
           }
           const line = next.value
@@ -64,6 +98,7 @@ export async function queryAudit(directory: string, clientId: string, projectId:
           if (segment === undefined || record.segment_id !== segment || record.sequence !== sequence + 1 || record.previous_hash !== previous || hash !== createHash('sha256').update(JSON.stringify(record)).digest('hex')) {
             throw new AuditQueryError('integrity')
           }
+          const parent = previous
           previous = hash
           sequence += 1
           const key = `${segmentName}:${String(sequence).padStart(16, '0')}`
@@ -76,11 +111,18 @@ export async function queryAudit(directory: string, clientId: string, projectId:
           } else {
             if (items.length === 0) throw new AuditQueryError('limit')
             hasMore = true
+            resume ??= { name: segmentName, position: point, previous: parent, sequence: sequence - 1, segment }
+            if (verified) { await lines.return(false); incomplete = old.incomplete; break }
           }
         }
+        const endStamp = await fileStamp(file)
+        if (verified && stamp !== endStamp) throw new AuditQueryError('unavailable')
+        if (stamp === endStamp) segments.set(name, { stamp, incomplete })
+        incompleteTail ||= incomplete
       } finally { await file.close() }
     }
     if (!cursorFound) throw new AuditQueryError('stale_cursor')
+    continuation = resume ? { scope, cursor: lastKey, resume, segments } : undefined
     return { events_json: items,
       next_cursor: hasMore ? Buffer.from(JSON.stringify({ client_id: clientId, project_id: projectId, task_id: taskId, key: lastKey })).toString('base64url') : '',
       incomplete_tail: incompleteTail, integrity: 'local_hash_chains_checked_not_externally_anchored',
@@ -90,6 +132,11 @@ export async function queryAudit(directory: string, clientId: string, projectId:
     if (error instanceof CompressedLogError) throw new AuditQueryError(error.reason)
     throw new AuditQueryError('unavailable')
   }
+}
+
+async function fileStamp(file: Awaited<ReturnType<typeof open>>): Promise<string> {
+  const s = await file.stat({ bigint: true })
+  return `${s.dev}/${s.ino}/${s.size}/${s.mtimeNs}/${s.ctimeNs}`
 }
 
 async function openAuditFile(path: string) {

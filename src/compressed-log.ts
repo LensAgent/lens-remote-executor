@@ -23,7 +23,7 @@ export async function writeBlocks(file: FileHandle, bytes: Uint8Array, encoding:
 }
 
 /** Snapshot the file length so a concurrent append cannot expose a moving tail. */
-async function* blocks(file: FileHandle, background = false): AsyncGenerator<Buffer, boolean> {
+async function* blocks(file: FileHandle, background = false, firstBlock = LOG_MAGIC.length, onBlock?: (block: number) => void): AsyncGenerator<Buffer, boolean> {
   const info = await file.stat()
   if (!info.isFile()) throw new CompressedLogError('integrity')
   let offset = 0
@@ -41,7 +41,9 @@ async function* blocks(file: FileHandle, background = false): AsyncGenerator<Buf
   if (info.size < LOG_MAGIC.length || !(await read(LOG_MAGIC.length)).equals(LOG_MAGIC)) {
     throw new CompressedLogError('integrity')
   }
+  offset = firstBlock
   while (offset < info.size) {
+    onBlock?.(offset)
     if (info.size - offset < 12) return true
     const header = await read(12)
     const compressedLength = header.readUInt32LE(0)
@@ -76,16 +78,21 @@ export async function readCompressedLog(file: FileHandle, maxDecodedBytes: numbe
 }
 
 /** Keep only one bounded logical record while validating arbitrarily many physical blocks. */
-export async function* readCompressedLogLines(file: FileHandle, maxLineBytes: number): AsyncGenerator<string, boolean> {
+export interface LogPosition { block: number; offset: number }
+
+export async function* readCompressedLogLines(file: FileHandle, maxLineBytes: number, from?: LogPosition, atLine?: (position: LogPosition) => void): AsyncGenerator<string, boolean> {
   const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
   const pending: Buffer[] = []
   let pendingBytes = 0
-  const stream = blocks(file)
+  let block = LOG_MAGIC.length
+  let start = { block, offset: 0 }
+  const stream = blocks(file, false, from?.block, position => { block = position })
   for (;;) {
     const next = await stream.next()
     if (next.done) return next.value || pendingBytes > 0
     const bytes = next.value
-    for (let offset = 0; offset < bytes.length;) {
+    for (let offset = block === from?.block ? from.offset : 0; offset < bytes.length;) {
+      if (pendingBytes === 0) start = { block, offset }
       const newline = bytes.indexOf(10, offset)
       const part = bytes.subarray(offset, newline < 0 ? bytes.length : newline)
       pendingBytes += part.length
@@ -96,6 +103,7 @@ export async function* readCompressedLogLines(file: FileHandle, maxLineBytes: nu
       catch { throw new CompressedLogError('integrity') }
       pending.length = 0
       pendingBytes = 0
+      atLine?.(start)
       yield line
       offset = newline + 1
     }
