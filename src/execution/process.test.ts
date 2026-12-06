@@ -18,6 +18,13 @@ test('command requests retain defaults and reject values outside server limits',
   assert.ok(maximumCommandOutputBytes * 3 < 16 * 1024 * 1024)
 })
 
+test('noninteractive commands receive EOF on stdin', async () => {
+  const result = await runProcess(process.execPath, ['-e', "process.stdin.on('end', () => console.log('EOF')).resume()"], process.cwd(), 5000, 1024)
+  assert.equal(result.timedOut, false)
+  assert.equal(result.exitCode, 0)
+  assert.equal(result.stdout.trim(), 'EOF')
+})
+
 test('command output is bounded across both streams while later output is drained', async () => {
   const result = await runProcess(process.execPath, ['-e', "for(let i=0;i<1000;i++){process.stdout.write('abcdefgh');process.stderr.write('ijklmnop')}"], process.cwd(), 10000, 1024)
   assert.equal(result.exitCode, 0)

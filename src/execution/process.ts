@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
 
 export interface ProcessResult {
   readonly exitCode: number
@@ -30,6 +30,7 @@ export function runProcess(
       cwd,
       env: processEnvironment(environment),
       shell: false,
+      stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
       detached: process.platform !== 'win32'
     })
@@ -128,7 +129,7 @@ export function processEnvironment(explicit: Readonly<Record<string, string>> = 
   return Object.fromEntries(selected.values())
 }
 
-async function terminateTree(child: ChildProcessWithoutNullStreams, closed: Promise<void>): Promise<void> {
+async function terminateTree(child: ChildProcess, closed: Promise<void>): Promise<void> {
   if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) {
     await closed
     return
