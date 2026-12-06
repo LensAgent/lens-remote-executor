@@ -482,7 +482,7 @@ async function editableBytes(target: string, path: string): Promise<Buffer> {
     const info = await handle.stat()
     if (!info.isFile()) fileError('FILE_NOT_TEXT', path, 'Target must be a regular UTF-8 file.')
     checkTextSize(path, info.size)
-    const bytes = Buffer.alloc(fileTextLimit + 1)
+    const bytes = Buffer.alloc(info.size + 1)
     let length = 0
     while (length < bytes.length) {
       const read = await handle.read(bytes, length, bytes.length - length, null)
@@ -490,6 +490,7 @@ async function editableBytes(target: string, path: string): Promise<Buffer> {
       length += read.bytesRead
     }
     checkTextSize(path, length)
+    if (length !== info.size) throw new RequestError('File changed during edit planning; retry the operation.', 'conflict')
     const content = bytes.subarray(0, length)
     fileText(content, path)
     return content
