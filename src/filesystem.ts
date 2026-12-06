@@ -4,7 +4,7 @@ import { chmod, link, lstat, mkdir, open, readdir, realpath, rename, stat, unlin
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import ignore from 'ignore'
 import { containsDirectory, DirectoryPolicyError, requireDirectoryPermissions, type DirectoryGrant, type DirectoryPermission } from './directory-policy.js'
-import { checkTextSize, contextualPatch, fileError, fileTextLimit, literalEdits, type FileEdit } from './file-edits.js'
+import { checkTextSize, contextualPatch, fileError, literalEdits, type FileEdit } from './file-edits.js'
 
 export interface FileEntry {
   readonly name: string
@@ -513,9 +513,10 @@ async function readDirectory(path: string, offset: number, startLine: number, ma
   nulDelimited: boolean, expectedDigest?: string, signal?: AbortSignal) {
   signal?.throwIfAborted()
   const names = (await readdir(path, { withFileTypes: true })).map(entry => entry.name + (entry.isDirectory() ? '/' : ''))
+  const cachedNames = previousListing?.names
   let listing = previousListing
-  if (!listing || listing.path !== path || listing.nulDelimited !== nulDelimited || listing.names.size !== names.length
-    || !names.every(listing.names.has, listing.names)) {
+  if (!listing || !cachedNames || listing.path !== path || listing.nulDelimited !== nulDelimited || listing.names.size !== names.length
+    || !names.every(name => cachedNames.has(name))) {
     const terminator = nulDelimited ? '\0' : '\n'
     const bytes = Buffer.from(names.length ? names.sort().join(terminator) + terminator : '')
     listing = { path, nulDelimited, names: new Set(names), bytes, digest: nulDelimited ? createHash('sha256').update(bytes).digest('hex') : undefined }
