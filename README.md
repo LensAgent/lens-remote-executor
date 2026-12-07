@@ -15,6 +15,12 @@
 
 ## 开发与运行
 
+### 登记自定义 Shell
+
+将 Executor 进程的 `EXECUTOR_SHELL_CONFIG_PATH` 指向本机的 JSON 配置文件，重启 Executor 后生效。文件的 `shells` 数组最多包含 32 项。每项填写解释器的绝对可执行路径 `executable` 和运行脚本所需的前置参数数组 `scriptArgs`。例如 Nushell 使用 `["-c"]`。Executor 会将完整脚本作为最后一个独立参数传入。
+
+已登记的解释器以 `custom` 类型出现在 Workspace Shell 列表中。如果它也能通过 PATH 自动发现，显式配置的启动参数优先。Facet 和 Agent 均使用列表返回的 `executable` 作为 `terminal_command_run.shell_executable_path`。
+
 要求 Node.js 24 或更高版本，以及 PATH 上可用的 `git`（≥ 2.29 可启用 SHA-256 对象格式，更低版本自动回退到默认格式）。`git` 是运行前置条件：`EditFile`/`PatchFile` 的文件历史存在一个由本服务独占的 Git 对象库中，无法记录历史的写入会直接失败，而不是静默产生一个不可 revert 的改动。v1 声明支持 Windows、Linux 和 macOS；当前验收目标为 Windows 11 x64、Linux x64、macOS `darwin-x64` 和 `darwin-arm64`。
 
 ```bash
