@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto'
 import { constants } from 'node:fs'
 import { access, realpath, stat } from 'node:fs/promises'
 import { delimiter, isAbsolute, join } from 'node:path'
@@ -6,7 +5,7 @@ import { RequestError } from '../request-error.js'
 import { processEnvironment } from './process.js'
 
 type ShellKind = 'powershell' | 'windows-powershell' | 'bash' | 'sh'
-export interface ShellPreset { readonly id: string; readonly kind: ShellKind; readonly executable: string }
+export interface ShellPreset { readonly kind: ShellKind; readonly executable: string }
 
 export async function discoverShells(signal: AbortSignal): Promise<{ readonly shells: readonly ShellPreset[]; readonly truncated: boolean }> {
   const pathValue = Object.entries(processEnvironment()).find(([name]) => name.toUpperCase() === 'PATH')?.[1] ?? ''
@@ -23,13 +22,13 @@ export async function discoverShells(signal: AbortSignal): Promise<{ readonly sh
         const candidate = join(directory, entry.name)
         if (!(await stat(candidate)).isFile()) continue
         await access(candidate, constants.X_OK)
-        const executable = await realpath(candidate)
+        // Keep the invocation name: sh and bash can point to the same binary.
+        const executable = join(await realpath(directory), entry.name)
         signal.throwIfAborted()
-        const identity = `${entry.kind}:${process.platform === 'win32' ? executable.toLowerCase() : executable}`
+        const identity = process.platform === 'win32' ? executable.toLowerCase() : executable
         if (seen.has(identity)) continue
         seen.add(identity)
-        const id = `${entry.kind}:${createHash('sha256').update(identity).digest('hex').slice(0, 20)}`
-        shells.push({ id, kind: entry.kind, executable })
+        shells.push({ kind: entry.kind, executable })
         if (shells.length > 32) return { shells: shells.slice(0, 32), truncated: true }
       } catch (error) {
         if (signal.aborted) signal.throwIfAborted()
@@ -41,8 +40,8 @@ export async function discoverShells(signal: AbortSignal): Promise<{ readonly sh
   return { shells, truncated: directories.length > 256 }
 }
 
-export async function shellInvocation(id: string, script: string, signal: AbortSignal): Promise<{ readonly command: string; readonly args: readonly string[] }> {
-  const selected = (await discoverShells(signal)).shells.find(shell => shell.id === id)
+export async function shellInvocation(shellExecutablePath: string, script: string, signal: AbortSignal): Promise<{ readonly command: string; readonly args: readonly string[] }> {
+  const selected = (await discoverShells(signal)).shells.find(shell => shell.executable === shellExecutablePath)
   if (selected === undefined) throw new RequestError('The selected Shell is no longer available.', 'not_found')
   const flags = selected.kind === 'powershell' || selected.kind === 'windows-powershell'
     ? ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command']

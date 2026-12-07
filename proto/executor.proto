@@ -392,7 +392,7 @@ message RunCommandRequest {
   int32 timeout_ms = 6;
   int32 output_limit_bytes = 7;
   bool full_access = 8;
-  string shell_id = 9;
+  string shell_executable_path = 9;
 }
 message ListShellsRequest {
   repeated string workspace_paths = 1;
@@ -400,7 +400,7 @@ message ListShellsRequest {
   string project_id = 3;
 }
 message ShellPreset {
-  string id = 1;
+  reserved 1;
   string kind = 2;
   string executable = 3;
 }

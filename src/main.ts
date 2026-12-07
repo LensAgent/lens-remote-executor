@@ -644,10 +644,10 @@ async function command(request: ObjectValue, signal: AbortSignal): ReturnType<ty
   const cwd = await files.existing(roots, optionalString(request.cwd) ?? '.', fullAccess)
   let executable = string(request.command)
   let args = strings(request.args)
-  const shellId = optionalString(request.shell_id)
-  if (shellId !== undefined) {
+  const shellExecutablePath = optionalString(request.shell_executable_path)
+  if (shellExecutablePath !== undefined) {
     if (args.length !== 0) throw new RequestError('Shell scripts cannot be combined with separate command arguments.')
-    const selected = await shellInvocation(shellId, executable, signal)
+    const selected = await shellInvocation(shellExecutablePath, executable, signal)
     executable = selected.command
     args = selected.args
   }
