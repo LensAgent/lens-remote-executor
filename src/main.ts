@@ -30,7 +30,7 @@ import { RequestError } from './request-error.js'
 import { FileHistory, type ReplyValue } from './history.js'
 import { runProcess, processEnvironment } from './execution/process.js'
 import { commandLimits } from './execution/limits.js'
-import { discoverShells, shellInvocation } from './execution/shells.js'
+import { discoverShells, loadShellConfig, shellInvocation } from './execution/shells.js'
 import { createWorktree, getWorktreeStatus } from './execution/worktrees.js'
 import { drainServer } from './shutdown.js'
 
@@ -51,6 +51,8 @@ const host = process.env.EXECUTOR_HOST ?? '127.0.0.1'
 const address = `${host}:${process.env.EXECUTOR_PORT ?? '50051'}`
 const allowedParent = resolve(process.env.EXECUTOR_ALLOWED_PARENT_DIR ?? process.cwd())
 const businessMode = process.env.EXECUTOR_BUSINESS_MODE === 'true'
+const shellConfigPath = process.env.EXECUTOR_SHELL_CONFIG_PATH
+const configuredShells = await loadShellConfig(shellConfigPath)
 const policyPath = process.env.EXECUTOR_DIRECTORY_POLICY_PATH
 const directoryPolicy = policyPath === undefined ? undefined : await DirectoryPolicy.load(policyPath, allowedParent)
 const localFolderConsent = process.env.EXECUTOR_LOCAL_FOLDER_CONSENT === 'true'
@@ -90,7 +92,7 @@ const protectedResources = await resolveProtectedResources([
   { path: `${pairPath}.lock.reaper`, kind: 'directory' },
   { path: `${pairPath}.staging`, kind: 'directory' },
   ...[process.env.EXECUTOR_STATE_DIR ?? 'executor-state', process.env.EXECUTOR_AUDIT_DIR ?? 'audit', process.env.EXECUTOR_EVIDENCE_DIR ?? 'evidence'].map(path => ({ path: resolve(path), kind: 'directory' as const })),
-  ...[policyPath, process.env.EXECUTOR_TLS_KEY_FILE, process.env.EXECUTOR_TLS_CERT_FILE, process.env.EXECUTOR_TLS_CA_FILE]
+  ...[policyPath, shellConfigPath, process.env.EXECUTOR_TLS_KEY_FILE, process.env.EXECUTOR_TLS_CERT_FILE, process.env.EXECUTOR_TLS_CA_FILE]
     .filter((path): path is string => path !== undefined).map(path => ({ path: resolve(path), kind: 'file' as const }))
 ])
 const defaultFiles = new WorkspaceFiles(allowedParent, undefined, [], [], () => undefined, protectedResources)
@@ -284,7 +286,7 @@ server.addService(loaded.lens.executor.v1.Executor.service, {
   runCommand: unary(async (request, signal) => processResponse(await command(request, signal))),
   listShells: unary(async (request, signal) => {
     await files.validateRoots(strings(request.workspace_paths))
-    return discoverShells(signal)
+    return discoverShells(signal, configuredShells)
   }),
   createWorktree: unary(async (request, signal) => createWorktree(files, strings(request.workspace_paths), string(request.target_name), string(request.branch), signal, assertAuthorization)),
   getWorktreeStatus: unary(async (request, signal) => getWorktreeStatus(files, strings(request.workspace_paths), string(request.path), signal, assertAuthorization)),
@@ -647,7 +649,7 @@ async function command(request: ObjectValue, signal: AbortSignal): ReturnType<ty
   const shellExecutablePath = optionalString(request.shell_executable_path)
   if (shellExecutablePath !== undefined) {
     if (args.length !== 0) throw new RequestError('Shell scripts cannot be combined with separate command arguments.')
-    const selected = await shellInvocation(shellExecutablePath, executable, signal)
+    const selected = await shellInvocation(shellExecutablePath, executable, signal, configuredShells)
     executable = selected.command
     args = selected.args
   }

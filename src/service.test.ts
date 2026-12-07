@@ -18,6 +18,8 @@ test('service pairs, grants a workspace search and drains through the Shutdown R
   const workspace = join(root, 'workspace')
   await mkdir(workspace)
   await writeFile(join(workspace, 'sample.txt'), 'found in workspace')
+  const shellConfig = join(root, 'shell config.json')
+  await writeFile(shellConfig, JSON.stringify({ shells: [{ executable: process.execPath, scriptArgs: ['-e'] }] }))
   const listener = createServer()
   listener.listen(0, '127.0.0.1')
   await once(listener, 'listening')
@@ -27,7 +29,7 @@ test('service pairs, grants a workspace search and drains through the Shutdown R
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('EXECUTOR_')))
   const child = spawn(process.execPath, ['--import', import.meta.resolve('tsx'), fileURLToPath(new URL('./main.ts', import.meta.url))], {
     cwd: root, windowsHide: true, stdio: 'ignore',
-    env: { ...env, EXECUTOR_HOST: '127.0.0.1', EXECUTOR_PORT: String(address.port), EXECUTOR_ALLOWED_PARENT_DIR: workspace }
+    env: { ...env, EXECUTOR_SHELL_CONFIG_PATH: shellConfig, EXECUTOR_HOST: '127.0.0.1', EXECUTOR_PORT: String(address.port), EXECUTOR_ALLOWED_PARENT_DIR: workspace }
   })
   const exited = once(child, 'exit')
   const service = loader.loadSync(fileURLToPath(new URL('../proto/executor.proto', import.meta.url)), { keepCase: true, longs: Number })
@@ -65,8 +67,13 @@ test('service pairs, grants a workspace search and drains through the Shutdown R
     await rpc('RevokeScope', { scope_id: 'fixture', scope_epoch: 1 })
     const grant = await rpc('InstallGrant', { scope_id: 'fixture', scope_epoch: 1, executor_boot_id: identity.executor_boot_id,
       core_boot_id: 'fixture-boot', run_id: 'run', workspace_id: 'workspace', workspace_paths: [workspace],
-      allowed_actions: ['Grep'], expires_at_ms: Date.now() + 20000 })
+      allowed_actions: ['Grep', 'ListShells', 'RunCommand'], expires_at_ms: Date.now() + 20000 })
     metadata.set('x-lens-grant-id', String(grant.grant_id))
+    const catalog = await rpc('ListShells', { workspace_id: 'workspace', workspace_paths: [workspace] })
+    const selected = (catalog.shells as { kind: string; executable: string }[]).find(shell => shell.kind === 'custom')
+    assert.ok(selected)
+    const result = await rpc('RunCommand', { workspace_paths: [workspace], cwd: '.', command: 'console.log("quoted script with spaces")', shell_executable_path: selected.executable })
+    assert.equal(String(result.stdout).trim(), 'quoted script with spaces')
     const results = await rpc('Grep', { path: '.', workspace_paths: [workspace], pattern: 'found', literal: true })
     assert.equal(results.count, 1)
     assert.equal((results.matches as { text: string }[])[0]?.text, 'found in workspace')
