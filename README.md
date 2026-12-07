@@ -11,7 +11,6 @@
 `lens-core` 作为 gRPC 客户端连接本服务监听的端口。两个仓库各自独立版本化、独立部署：
 
 - `proto/executor.proto` 是本仓库分发的 gRPC 契约副本；`lens-core` 侧维护另一份独立副本（`core/proto/executor.proto`）。**两份副本目前靠人工保持一致**——修改本仓库的 RPC 契约（新增/修改 message 或 rpc）时，必须同步修改 `lens-core` 侧的副本，否则两边的 Protobuf 定义会漂移而没有自动检测。之前当两者同处一个仓库时有 CI 的 `proto-drift` job 做字节级比对；拆分后暂时没有跨仓库的等价机制。
-- `src/execution/process.ts`（本仓库的终端子进程运行器）与 `lens-core` 的 `core/src/execution/lsp-process.ts`（LSP 子进程管理）是两份独立维护、不共享文件的实现，历史上源自同一段代码但已经按各自需求分别演化。
 
 ## 开发与运行
 
