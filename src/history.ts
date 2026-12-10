@@ -2,7 +2,7 @@ import { RequestError } from './request-error.js'
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
-import { access, mkdir, open, readFile, readdir, unlink } from 'node:fs/promises'
+import { access, mkdir, readFile, readdir, unlink } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { writeAtomic } from './filesystem.js'
 import type { IdleMaintenance } from './idle-maintenance.js'
@@ -203,14 +203,7 @@ export class FileHistory {
     process.once('exit', () => lock.close())
   }
 
-  // Collapses requests that are already running for the same Call. replay() handles a retry that
-  // arrives after the first attempt finished; this handles one that arrives while it is still in
-  // flight, where there is no committed record to replay yet. Both callers get the same promise, so
-  // the work happens once and a failure is reported to both.
-  //
-  // Keyed by digest as well as Call id: two concurrent requests carrying one Call id but different
-  // arguments must not be collapsed into each other's answer. They stay separate and hit the digest
-  // mismatch check instead.
+  // Serialize retries by Call identity so each attempt checks committed history with its own authorization.
   once<T>(workspaceId: string, callId: string, _digest: string, action: () => Promise<T>): Promise<T> {
     if (!validWorkspace(workspaceId)) return Promise.reject(new RequestError('Workspace id is invalid.'))
     const key = JSON.stringify([workspaceId, callId])
