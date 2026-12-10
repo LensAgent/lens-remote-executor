@@ -56,8 +56,11 @@ export class ExecutionGrants {
     const ttl = duration(request.ttl_ms)
     const generation = this.#policyGeneration
     const protectedFiles = list(request.protected_paths ?? []), protectedDirectories = list(request.protected_directories ?? [])
-    if (protectedFiles.length + protectedDirectories.length > 256 || [...protectedFiles, ...protectedDirectories].some(path => !isAbsolute(path) || path.length > 4096)) throw denied('PROTECTED_RESOURCE_INVALID')
+    const families = list(request.protected_file_families ?? [])
+    const paths = [...protectedFiles, ...protectedDirectories, ...families]
+    if (paths.length > 256 || paths.some(path => !isAbsolute(path) || path.length > 4096)) throw denied('PROTECTED_RESOURCE_INVALID')
     const protectedResources = await resolveProtectedResources([
+      ...families.map(path => ({ path, kind: 'file_family' as const })),
       ...protectedFiles.map(path => ({ path, kind: 'file' as const })),
       ...protectedDirectories.map(path => ({ path, kind: 'directory' as const }))
     ])

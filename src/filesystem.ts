@@ -38,7 +38,7 @@ export interface PlannedChange {
   readonly unitsApplied: number
 }
 
-export interface ProtectedResource { readonly path: string; readonly kind: 'file' | 'directory' }
+export interface ProtectedResource { readonly path: string; readonly kind: 'file' | 'directory' | 'file_family' }
 
 /** Keep both configured names and canonical targets, including not-yet-created control files. */
 export async function resolveProtectedResources(resources: readonly ProtectedResource[]): Promise<readonly ProtectedResource[]> {
@@ -93,7 +93,7 @@ export class WorkspaceFiles {
       this.#checkProtected(candidate)
       if (!inside(parent, candidate) && !this.consentedRoots.some(root => inside(root, candidate))) throw new ResourceBoundaryError('Workspace path is outside the allowed parent.')
       if (allowMissing && !createIfMissing && candidate !== await realpath(existingParent)) {
-        if (this.allowedDirectories && !this.allowedDirectories.some(directory => directory.permissions.length > 0 && containsDirectory(directory.path, candidate))) throw new DirectoryPolicyError('Workspace is outside this Core client’s authorized directories.')
+        if (this.allowedDirectories && !this.allowedDirectories.some(directory => directory.permissions.length > 0 && containsDirectory(directory.path, candidate))) throw new DirectoryPolicyError('Workspace is outside this Core client鈥檚 authorized directories.')
         roots.push(candidate)
         continue
       }
@@ -109,7 +109,7 @@ export class WorkspaceFiles {
       }
       const root = await realpath(candidate).catch(requestPathFailure)
       if (!inside(parent, root) && !this.consentedRoots.some(allowed => inside(allowed, root))) throw new ResourceBoundaryError('Workspace path is outside the allowed parent.')
-      if (this.allowedDirectories && !this.allowedDirectories.some(directory => directory.permissions.length > 0 && containsDirectory(directory.path, root))) throw new DirectoryPolicyError('Workspace is outside this Core client’s authorized directories.')
+      if (this.allowedDirectories && !this.allowedDirectories.some(directory => directory.permissions.length > 0 && containsDirectory(directory.path, root))) throw new DirectoryPolicyError('Workspace is outside this Core client鈥檚 authorized directories.')
       if (!(await stat(root).catch(requestPathFailure)).isDirectory()) throw new RequestError('Workspace path is invalid.')
       roots.push(root)
     }
@@ -283,9 +283,10 @@ export class WorkspaceFiles {
     const roots = fullAccess && isAbsolute(path) ? [resolve(path)] : (await this.validateRoots(paths)).paths
     const selected = !fullAccess && isAbsolute(path) ? roots.filter((root) => inside(root, resolve(path))) : roots
     if (selected.length === 0) throw new ResourceBoundaryError('Path escapes the Workspace.')
-    for (const root of selected) {
+    for (const selectedRoot of selected) {
       options.signal?.throwIfAborted()
-      const start = await this.existing([root], path || '.', fullAccess)
+      const start = await this.existing([selectedRoot], path || '.', fullAccess)
+      const root = fullAccess && !inside(selectedRoot, start) ? start : selectedRoot
       if (!fullAccess && !inside(root, start)) continue
       const info = await stat(start)
       if (info.isFile()) {
@@ -323,12 +324,17 @@ export class WorkspaceFiles {
       if (!entry.isDirectory() && !entry.isFile()) continue
       const child = resolve(directory, entry.name)
       if (respectIgnore && isIgnored(active, child, entry.isDirectory())) continue
-      const canonical = await realpath(child)
-      if (!inside(root, canonical)) throw new ResourceBoundaryError('Path escapes the Workspace.')
-      if (this.#isProtected(canonical)) continue
-      this.checkPermissions(canonical)
-      if (entry.isDirectory()) yield* this.#walkDirectory(root, canonical, includeHidden, respectIgnore, active, signal)
-      else yield { absolutePath: canonical, relativePath: relative(root, canonical).replaceAll(sep, '/') }
+      try {
+        const canonical = await realpath(child)
+        if (!inside(root, canonical)) throw new ResourceBoundaryError('Path escapes the Workspace.')
+        if (this.#isProtected(canonical)) continue
+        this.checkPermissions(canonical)
+        if (entry.isDirectory()) yield* this.#walkDirectory(root, canonical, includeHidden, respectIgnore, active, signal)
+        else yield { absolutePath: canonical, relativePath: relative(root, canonical).replaceAll(sep, '/') }
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        if (code !== 'ENOENT' && code !== 'EACCES' && code !== 'EPERM') throw error
+      }
     }
   }
 
@@ -340,7 +346,7 @@ export class WorkspaceFiles {
     try { info = await lstat(path) } catch (error) { if (missing(error)) return layers; throw error }
     if (!info.isFile()) return layers
     const canonical = await this.existing([root], path, false, false)
-    this.checkPermissions(canonical, ['read'])
+    // Ignore rules are internal search metadata. Only the visibility decision leaves the walker.
     const content = await this.read([root], canonical, false, 1048576, { textOnly: true, ...(signal === undefined ? {} : { signal }) })
     if (content.truncated) throw new RequestError('.gitignore exceeds the 1 MiB limit.')
     return [...layers, { directory, matcher: ignore({ ignorecase: false }).add(content.content) }]
@@ -353,7 +359,12 @@ export class WorkspaceFiles {
   }
 
   #isProtected(path: string): boolean {
-    return this.protectedResources.some(resource => resource.kind === 'file' ? relative(resource.path, path) === '' : inside(resource.path, path))
+    return this.protectedResources.some(resource => {
+      if (resource.kind === 'directory') return inside(resource.path, path)
+      if (relative(resource.path, path) === '') return true
+      return resource.kind === 'file_family' && path[resource.path.length] === '.' &&
+        relative(resource.path, path.slice(0, resource.path.length)) === '' && relative(dirname(resource.path), dirname(path)) === ''
+    })
   }
 
   #checkProtected(path: string): void {

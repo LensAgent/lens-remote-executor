@@ -495,7 +495,7 @@ function unary(handler: (request: ObjectValue, signal: AbortSignal, clientId?: s
           controller.signal.throwIfAborted()
           assertAuthorization()
           // Check before history idempotency replay too: revocation must not expose old write receipts.
-          if (directoryPolicy && ['EditFile', 'PatchFile'].includes(method)) await files.canonical(strings(request.workspace_paths), string(request.path), false)
+          if (['EditFile', 'PatchFile'].includes(method)) await files.canonical(strings(request.workspace_paths), string(request.path), request.full_access === true)
           return handler(request, controller.signal, principal.client_id)
         })
         let response = await (grant === undefined ? execute() : authorizationContext.run({ grant, method }, execute))

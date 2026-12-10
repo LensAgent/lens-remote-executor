@@ -30,7 +30,8 @@ export function directoryOperationPermissions(method: string, request: Readonly<
     case 'BrowseProject': case 'ListAllowedParent': return ['list']
     case 'Glob': return ['search', 'list']
     case 'Grep': return ['search', 'read']
-    case 'EditFile': case 'PatchFile': return ['write']
+    case 'EditFile': return request.operation === undefined || request.operation === 'create' ? ['write'] : ['read', 'write']
+    case 'PatchFile': return ['read', 'write']
     default: throw new DirectoryPolicyError('The operation is disabled under directory permissions.')
   }
 }

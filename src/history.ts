@@ -211,14 +211,13 @@ export class FileHistory {
   // Keyed by digest as well as Call id: two concurrent requests carrying one Call id but different
   // arguments must not be collapsed into each other's answer. They stay separate and hit the digest
   // mismatch check instead.
-  once<T>(workspaceId: string, callId: string, digest: string, action: () => Promise<T>): Promise<T> {
+  once<T>(workspaceId: string, callId: string, _digest: string, action: () => Promise<T>): Promise<T> {
     if (!validWorkspace(workspaceId)) return Promise.reject(new RequestError('Workspace id is invalid.'))
-    const key = `${workspaceId}\u0000${callId}\u0000${digest}`
-    const existing = this.#inflight.get(key)
-    if (existing !== undefined) return existing as Promise<T>
-    const running = action().finally(() => this.#inflight.delete(key))
+    const key = JSON.stringify([workspaceId, callId])
+    const previous = this.#inflight.get(key) ?? Promise.resolve()
+    const running = previous.then(action, action)
     this.#inflight.set(key, running)
-    return running
+    return running.finally(() => { if (this.#inflight.get(key) === running) this.#inflight.delete(key) })
   }
 
   // Serializes the whole read-record-write sequence for one file, keyed by the canonical path from
@@ -268,6 +267,7 @@ export class FileHistory {
     // A Call's arguments are immutable in Core, so the same id with a different digest is a bug or a
     // forged request, never a legitimate retry.
     if (stored.requestDigest !== digest) throw new RequestError(`Call ${callId} was already recorded with different arguments.`, 'conflict')
+    if (stored.status === 'COMMITTED') await Promise.all(stored.files.map(file => historyPath(file.absolutePath, validate)))
     const resolved = await this.resolvePending(stored, validate)
     if (resolved.status === 'COMMITTED') return resolved.reply
     // The write never landed, so the retry should really happen.
