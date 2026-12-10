@@ -60,6 +60,8 @@ message InstallGrantRequest {
   repeated string protected_paths = 14;
   repeated string protected_directories = 15;
   uint32 ttl_ms = 16;
+  // Protect the file and same-directory rotation/repair files beginning with its basename and a dot.
+  repeated string protected_file_families = 17;
 }
 message RenewGrantRequest { string grant_id = 1; int64 scope_epoch = 2; reserved 3; uint32 ttl_ms = 4; }
 message ExecutionGrantResponse { string grant_id = 1; string executor_boot_id = 2; reserved 3; uint32 ttl_ms = 4; }
