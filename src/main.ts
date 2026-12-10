@@ -150,6 +150,7 @@ const maxMessageBytes = 16 * 1024 * 1024
 let stopping = false
 const commandControllers = new Set<AbortController>()
 const server = new grpc.Server({
+  'grpc.max_concurrent_streams': 128,
   'grpc.max_receive_message_length': maxMessageBytes,
   'grpc.max_send_message_length': maxMessageBytes
 })
@@ -424,6 +425,9 @@ function scopedFiles(principal: PairRecord, method?: string, request: ObjectValu
 }
 
 
+let rejectionWindowEnd = 0
+let rejectionCount = 0
+
 function unary(handler: (request: ObjectValue, signal: AbortSignal, clientId?: string) => Promise<ObjectValue> | ObjectValue): (call: UnaryCall, callback: Callback) => void {
   return (call, callback) => {
     // Awaited rather than checked synchronously: approving a client on first contact writes the pair file, and
@@ -450,15 +454,17 @@ function unary(handler: (request: ObjectValue, signal: AbortSignal, clientId?: s
       }
       // Health probes are not business operations and would otherwise dominate the log.
       const audited = !call.getPath().endsWith('/Health')
-      if (audited && !await record({ event_type: 'rpc_started' })) return
       let principal: PairRecord
       try {
         principal = access.authenticate(call.metadata)
       } catch (error) {
-        if (audited && !await record({ event_type: 'rpc_rejected', reason_code: 'CLIENT_NOT_VERIFIED', paired_client: false })) return
+        const now = performance.now()
+        if (now >= rejectionWindowEnd) { rejectionWindowEnd = now + 1000; rejectionCount = 0 }
+        if (audited && rejectionCount++ < 8 && !await record({ event_type: 'rpc_rejected', reason_code: 'CLIENT_NOT_VERIFIED', paired_client: false })) return
         callback(asServiceError(error), null)
         return
       }
+      if (audited && !await record({ event_type: 'rpc_started' })) return
       const controller = new AbortController()
       const cancel = (): void => controller.abort(new Error('RPC cancelled.'))
       call.once('cancelled', cancel)
