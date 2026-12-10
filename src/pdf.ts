@@ -1,3 +1,4 @@
+import { RequestError } from './request-error.js'
 import { Worker } from 'node:worker_threads'
 import { createHash } from 'node:crypto'
 import { dirname, join } from 'node:path'
@@ -76,9 +77,9 @@ let activeParsers = 0
 
 export async function extractPdf(bytes: Uint8Array, startPage: number, endPage: number, maxChars: number, signal: AbortSignal, tables = false): Promise<PdfResult> {
   signal.throwIfAborted()
-  if (!Number.isSafeInteger(startPage) || startPage < 1 || !Number.isSafeInteger(endPage) || endPage < startPage || endPage - startPage >= 20) throw new Error('Read 1 to 20 pages per request using positive start_page/end_page.')
-  if (!Number.isSafeInteger(maxChars) || maxChars < 100 || maxChars > 200000) throw new Error('max_chars must be between 100 and 200000.')
-  if (activeParsers >= 2) throw new Error('PDF parser is busy; retry after the current requests finish.')
+  if (!Number.isSafeInteger(startPage) || startPage < 1 || !Number.isSafeInteger(endPage) || endPage < startPage || endPage - startPage >= 20) throw new RequestError('Read 1 to 20 pages per request using positive start_page/end_page.')
+  if (!Number.isSafeInteger(maxChars) || maxChars < 100 || maxChars > 200000) throw new RequestError('max_chars must be between 100 and 200000.')
+  if (activeParsers >= 2) throw new RequestError('PDF parser is busy; retry after the current requests finish.', 'resource_exhausted')
   const module = import.meta.resolve('pdfjs-dist/legacy/build/pdf.mjs')
   const assets = dirname(dirname(dirname(fileURLToPath(module))))
   const tablesModule = new URL(import.meta.url.endsWith('.ts') ? './pdf-tables.ts' : './pdf-tables.js', import.meta.url).href
@@ -96,13 +97,16 @@ export async function extractPdf(bytes: Uint8Array, startPage: number, endPage: 
       else if (result) resolve(result)
     }
     const abort = (): void => finish(new Error('PDF extraction cancelled.'))
-    const timer = setTimeout(() => finish(new Error('PDF extraction exceeded the 30-second limit.')), 30000)
+    const timer = setTimeout(() => finish(new RequestError('PDF extraction exceeded the 30-second limit.', 'deadline_exceeded')), 30000)
     signal.addEventListener('abort', abort, { once: true })
     if (signal.aborted) abort()
     worker.once('error', error => finish(error))
     worker.once('exit', () => finish(new Error('PDF parser terminated without a result.')))
     worker.once('message', (message: { error?: string; result?: Omit<PdfResult, 'file_hash'> }) => {
-      if (message.error) finish(new Error(message.error))
+      if (message.error) {
+        const publicErrors = ['Encrypted PDF is not supported. Provide an unencrypted copy.', 'PDF parsing failed: PDF exceeds the 2000-page document limit.', 'PDF parsing failed: start_page exceeds the PDF page count.']
+        finish(new RequestError(publicErrors.includes(message.error) ? message.error : 'PDF parsing failed. Verify that the PDF is readable.'))
+      }
       else if (message.result) finish(undefined, { ...message.result, file_hash: `sha256:${createHash('sha256').update(bytes).digest('hex')}` })
       else finish(new Error('PDF parser returned no result.'))
     })

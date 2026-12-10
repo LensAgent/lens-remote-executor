@@ -203,7 +203,7 @@ server.addService(loaded.lens.executor.v1.Executor.service, {
     const start = range(request.start_page, 1, 1, 2000)
     const end = range(request.end_page, Math.min(2000, start + 9), 1, 2000)
     const max = range(request.max_chars, 60000, 100, 200000)
-    if (end < start || end - start >= 20) throw new Error('Read 1 to 20 pages per request using start_page/end_page.')
+    if (end < start || end - start >= 20) throw new RequestError('Read 1 to 20 pages per request using start_page/end_page.')
     const bytes = await files.pdfBytes(strings(request.workspace_paths), string(request.path), request.full_access === true, signal)
     return { ...await extractPdf(bytes, start, end, max, signal, request.extract_tables === true) }
   }),
@@ -683,7 +683,7 @@ async function command(request: ObjectValue, signal: AbortSignal): ReturnType<ty
 }
 
 function processResponse(result: Awaited<ReturnType<typeof runProcess>>): ObjectValue {
-  if (result.startError !== null) throw new Error(result.startError)
+  if (result.startError !== null) throw new RequestError('Could not start the executable. Check its name and execute permission.', 'failed_precondition')
   return {
     exit_code: result.exitCode,
     signal: result.signal ?? (result.timedOut ? 'TIMEOUT' : result.cancelled ? 'CANCELLED' : ''),

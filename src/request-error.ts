@@ -1,6 +1,6 @@
 /** Expected request failures, distinguished from Executor storage or process faults. */
 export class RequestError extends Error {
-  constructor(message: string, readonly kind: 'invalid_argument' | 'not_found' | 'permission_denied' | 'conflict' | 'failed_precondition' = 'invalid_argument') {
+  constructor(message: string, readonly kind: 'invalid_argument' | 'not_found' | 'permission_denied' | 'conflict' | 'failed_precondition' | 'resource_exhausted' | 'deadline_exceeded' = 'invalid_argument') {
     super(message)
     this.name = 'RequestError'
   }

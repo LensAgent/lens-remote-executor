@@ -28,7 +28,8 @@ export function asServiceError(error: unknown, cancelled = false): grpc.ServiceE
   if (error instanceof FileOperationError) return serviceError(JSON.stringify(error.details), grpc.status.INVALID_ARGUMENT)
   if (error instanceof RequestError) {
     const codes = { invalid_argument: grpc.status.INVALID_ARGUMENT, not_found: grpc.status.NOT_FOUND,
-      permission_denied: grpc.status.PERMISSION_DENIED, conflict: grpc.status.ABORTED, failed_precondition: grpc.status.FAILED_PRECONDITION }
+      permission_denied: grpc.status.PERMISSION_DENIED, conflict: grpc.status.ABORTED, failed_precondition: grpc.status.FAILED_PRECONDITION,
+      resource_exhausted: grpc.status.RESOURCE_EXHAUSTED, deadline_exceeded: grpc.status.DEADLINE_EXCEEDED }
     return serviceError(error.message, codes[error.kind])
   }
   const code = (error as NodeJS.ErrnoException | null)?.code

@@ -9,7 +9,7 @@ export async function createWorktree(files: WorkspaceFiles, paths: readonly stri
   signal: AbortSignal, authorize: () => void): Promise<{ readonly path: string; readonly branch: string; readonly commit: string }> {
   if (paths.length !== 2) throw new RequestError('A source and destination Workspace root are required.')
   if (!targetName || targetName === '.' || targetName === '..' || Array.from(targetName).some(char => char === '/' || char === '\\' || char.charCodeAt(0) < 32)
-    || (process.platform === 'win32' && (/[<>:"|?*]/u.test(targetName) || /[. ]$/u.test(targetName)))) {
+    || (process.platform === 'win32' && (/^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9\u00b9\u00b2\u00b3])(?:\.|$)/iu.test(targetName) || /[<>:"|?*]/u.test(targetName) || /[. ]$/u.test(targetName)))) {
     throw new RequestError('The Worktree name must be one directory name.')
   }
   if (!branch || branch.startsWith('-') || branch.includes('@{')) throw new RequestError('The branch name is invalid.')
@@ -66,12 +66,12 @@ export async function getWorktreeStatus(files: WorkspaceFiles, paths: readonly s
   const actual = await files.existing([destination], path, false)
   if (pathIdentity(actual) !== pathIdentity(path)) throw new RequestError('The registered Worktree path has changed.', 'failed_precondition')
   const git = await findGit(signal)
-  const run = async (cwd: string, args: readonly string[]): Promise<ProcessResult> => {
+  const run = async (cwd: string, args: readonly string[], statusOnly = false): Promise<ProcessResult> => {
     signal.throwIfAborted()
     authorize()
     const result = await runProcess(git, ['--no-optional-locks', '-c', `core.hooksPath=${process.platform === 'win32' ? 'NUL' : '/dev/null'}`,
       '-c', 'core.fsmonitor=false', '-C', cwd, ...args], cwd, 30000, 2 * 1024 * 1024, signal)
-    if (result.exitCode !== 0 || result.startError !== null || result.timedOut || result.cancelled || result.totalTruncated) {
+    if (result.exitCode !== 0 || result.startError !== null || result.timedOut || result.cancelled || (result.totalTruncated && !(statusOnly && result.stdout.length > 0))) {
       throw new RequestError('Git could not determine the complete Worktree status.', 'failed_precondition')
     }
     return result
@@ -88,7 +88,7 @@ export async function getWorktreeStatus(files: WorkspaceFiles, paths: readonly s
   if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(commit) || (reference === undefined && !detached)) {
     throw new RequestError('Git returned an incomplete Worktree identity.', 'failed_precondition')
   }
-  const status = await run(actual, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=matching'])
+  const status = await run(actual, ['status', '--porcelain=v1', '-z', '--untracked-files=normal'], true)
   return { path: actual, branch: reference?.slice('branch refs/heads/'.length) ?? '', commit, detached,
     locked: entry.some(field => field === 'locked' || field.startsWith('locked ')), has_changes: status.stdout.length > 0 }
 }

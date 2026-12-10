@@ -62,7 +62,7 @@ export class WorkspaceFiles {
     try {
       const info = await handle.stat()
       const maximum = 32 * 1024 * 1024
-      if (!info.isFile() || info.size > maximum) throw new Error('PDF must be a regular file no larger than 32 MiB.')
+      if (!info.isFile() || info.size > maximum) throw new RequestError('PDF must be a regular file no larger than 32 MiB.')
       const bytes = Buffer.alloc(info.size + 1)
       let length = 0
       while (length < bytes.length) {
@@ -72,7 +72,7 @@ export class WorkspaceFiles {
         if (!read.bytesRead) break
         length += read.bytesRead
       }
-      if (length !== info.size || !bytes.subarray(0, Math.min(length, 1024)).includes(Buffer.from('%PDF-'))) throw new Error('File changed during reading or is not a PDF.')
+      if (length !== info.size || !bytes.subarray(0, Math.min(length, 1024)).includes(Buffer.from('%PDF-'))) throw new RequestError('File changed during reading or is not a PDF.')
       return bytes.subarray(0, length)
     } finally { await handle.close() }
   }
@@ -93,7 +93,7 @@ export class WorkspaceFiles {
       this.#checkProtected(candidate)
       if (!inside(parent, candidate) && !this.consentedRoots.some(root => inside(root, candidate))) throw new ResourceBoundaryError('Workspace path is outside the allowed parent.')
       if (allowMissing && !createIfMissing && candidate !== await realpath(existingParent)) {
-        if (this.allowedDirectories && !this.allowedDirectories.some(directory => directory.permissions.length > 0 && containsDirectory(directory.path, candidate))) throw new DirectoryPolicyError('Workspace is outside this Core client鈥檚 authorized directories.')
+        if (this.allowedDirectories && !this.allowedDirectories.some(directory => directory.permissions.length > 0 && containsDirectory(directory.path, candidate))) throw new DirectoryPolicyError('Workspace is outside this Core client閳ユ獨 authorized directories.')
         roots.push(candidate)
         continue
       }
@@ -109,7 +109,7 @@ export class WorkspaceFiles {
       }
       const root = await realpath(candidate).catch(requestPathFailure)
       if (!inside(parent, root) && !this.consentedRoots.some(allowed => inside(allowed, root))) throw new ResourceBoundaryError('Workspace path is outside the allowed parent.')
-      if (this.allowedDirectories && !this.allowedDirectories.some(directory => directory.permissions.length > 0 && containsDirectory(directory.path, root))) throw new DirectoryPolicyError('Workspace is outside this Core client鈥檚 authorized directories.')
+      if (this.allowedDirectories && !this.allowedDirectories.some(directory => directory.permissions.length > 0 && containsDirectory(directory.path, root))) throw new DirectoryPolicyError('Workspace is outside this Core client閳ユ獨 authorized directories.')
       if (!(await stat(root).catch(requestPathFailure)).isDirectory()) throw new RequestError('Workspace path is invalid.')
       roots.push(root)
     }
