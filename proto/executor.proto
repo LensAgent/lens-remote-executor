@@ -50,7 +50,7 @@ message InstallGrantRequest {
   repeated string workspace_paths = 6;
   repeated string allowed_actions = 7;
   bool full_access = 8;
-  int64 expires_at_ms = 9;
+  reserved 9;
   string executor_boot_id = 10;
   string core_boot_id = 11;
   string task_id = 12;
@@ -59,9 +59,10 @@ message InstallGrantRequest {
   // These restrictions only narrow access; Executor's own protected resources always remain.
   repeated string protected_paths = 14;
   repeated string protected_directories = 15;
+  uint32 ttl_ms = 16;
 }
-message RenewGrantRequest { string grant_id = 1; int64 scope_epoch = 2; int64 expires_at_ms = 3; }
-message ExecutionGrantResponse { string grant_id = 1; string executor_boot_id = 2; int64 expires_at_ms = 3; }
+message RenewGrantRequest { string grant_id = 1; int64 scope_epoch = 2; reserved 3; uint32 ttl_ms = 4; }
+message ExecutionGrantResponse { string grant_id = 1; string executor_boot_id = 2; reserved 3; uint32 ttl_ms = 4; }
 message RevokeScopeRequest { string scope_id = 1; int64 scope_epoch = 2; }
 message RevokeScopeResponse { string executor_boot_id = 1; int64 scope_epoch = 2; int32 cancelled_operations = 3; }
 
