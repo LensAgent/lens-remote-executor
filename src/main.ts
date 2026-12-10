@@ -26,6 +26,7 @@ import { fileError, type FileEdit } from './file-edits.js'
 // default handling would end a healthy process. stdout is a startup courtesy, not a dependency.
 process.stdout.on('error', () => undefined)
 import { asServiceError, serviceError } from './rpc-errors.js'
+import { runSearch, type Match } from './search-worker.js'
 import { RequestError } from './request-error.js'
 import { FileHistory, type ReplyValue } from './history.js'
 import { runProcess, processEnvironment } from './execution/process.js'
@@ -284,8 +285,8 @@ server.addService(loaded.lens.executor.v1.Executor.service, {
       conflicts: outcome.conflicts.map((entry) => ({ call_id: entry.callId, path: entry.path, reason: entry.reason }))
     }
   }),
-  glob: unary(async (request, signal) => glob(request, signal)),
-  grep: unary(async (request, signal) => grep(request, signal)),
+  glob: unary(async (request, signal) => runSearch(signal, match => glob(request, signal, match))),
+  grep: unary(async (request, signal) => runSearch(signal, match => grep(request, signal, match))),
   browseProject: unary(async (request) => {
     const result = await files.browse(strings(request.workspace_paths), optionalString(request.path) ?? '.', request.full_access === true)
     return { relative_path: result.path, entries: result.entries.map((entry) => ({ name: entry.name, is_directory: entry.isDirectory })) }
@@ -595,7 +596,7 @@ function requestDigest(fields: readonly (string | boolean | readonly string[])[]
   return createHash('sha256').update(JSON.stringify(fields), 'utf8').digest('hex')
 }
 
-async function glob(request: ObjectValue, signal: AbortSignal): Promise<ObjectValue> {
+async function glob(request: ObjectValue, signal: AbortSignal, match: Match): Promise<ObjectValue> {
   const matcher = wildcard(string(request.pattern))
   const maximum = range(request.max_results, 1000, 1, 10000)
   const matches: string[] = []
@@ -606,7 +607,7 @@ async function glob(request: ObjectValue, signal: AbortSignal): Promise<ObjectVa
     respectIgnore: request.include_ignored !== true, signal, onIgnoreStatus: status => statuses.add(status), onIgnoredPath: () => { ignoredPath = true }
   })) {
     if (signal.aborted) throw signal.reason
-    if (!matcher.test(file.relativePath)) continue
+    if ((await match(matcher, file.relativePath)).length === 0) continue
     if (matches.length === maximum) {
       truncated = true
       break
@@ -616,7 +617,7 @@ async function glob(request: ObjectValue, signal: AbortSignal): Promise<ObjectVa
   return { matches, count: matches.length, truncated, gitignore_status: ignoreStatus(statuses), gitignore_path_ignored: ignoredPath }
 }
 
-async function grep(request: ObjectValue, signal: AbortSignal): Promise<ObjectValue> {
+async function grep(request: ObjectValue, signal: AbortSignal, match: Match): Promise<ObjectValue> {
   const expression = searchExpression(string(request.pattern), request.literal === true, request.case_insensitive === true)
   const fileMatcher = optionalString(request.glob) === undefined ? null : wildcard(string(request.glob))
   const maximum = range(request.max_results, 1000, 1, 10000)
@@ -631,13 +632,14 @@ async function grep(request: ObjectValue, signal: AbortSignal): Promise<ObjectVa
     respectIgnore: request.include_ignored !== true, signal, onIgnoreStatus: status => statuses.add(status), onIgnoredPath: () => { ignoredPath = true }
   })) {
     if (signal.aborted) throw signal.reason
-    if (fileMatcher !== null && !fileMatcher.test(file.relativePath)) continue
+    if (fileMatcher !== null && (await match(fileMatcher, file.relativePath)).length === 0) continue
     const content = await files.read(strings(request.workspace_paths), file.absolutePath, request.full_access === true, maxBytes, { signal })
     truncated ||= content.truncated
     if (content.content.includes('\0')) continue
-    for (const [index, line] of content.content.split(/\r?\n/u).entries()) {
-      expression.lastIndex = 0
-      if (!expression.test(line)) continue
+    const indices = await match(expression, content.content, true, maximum - matches.length + 1)
+    const lines = content.content.split(/\r?\n/u)
+    for (const index of indices) {
+      const line = lines[index] as string
       const matchBytes = Buffer.byteLength(file.absolutePath) + Buffer.byteLength(line) + 32
       if (matches.length === maximum || matchBytes > remainingBytes) {
         return { matches, count: matches.length, truncated: true, gitignore_status: ignoreStatus(statuses), gitignore_path_ignored: ignoredPath }
@@ -747,6 +749,7 @@ async function credentials(): Promise<grpc.ServerCredentials> {
 }
 
 function wildcard(pattern: string): RegExp {
+  if (Buffer.byteLength(pattern) > 4096) throw new RequestError('The glob pattern is too large.')
   const normalized = pattern.replaceAll('\\', '/')
   let source = normalized.includes('/') ? '^' : '^(?:.*/)?'
   for (let index = 0; index < normalized.length; index += 1) {
