@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, open, readdir, unlink } from 'node:fs/promises'
+import { serviceError } from './rpc-errors.js'
+import { status } from '@grpc/grpc-js'
 import { join } from 'node:path'
 import { coolStoredObject, rawObject, readStoredObject } from './stored-object.js'
 import type { IdleMaintenance } from './idle-maintenance.js'
@@ -18,6 +20,8 @@ export interface EvidenceReceipt {
 
 /** Sensitive snapshots live beside, not inside, the metadata-only audit log. */
 export class EvidenceStore {
+  #reservedBytes = 0
+  #fileCount = 0
   #ready: Promise<void> | undefined
   constructor(readonly directory: string, readonly maintenance?: IdleMaintenance) {}
 
@@ -31,9 +35,22 @@ export class EvidenceStore {
     await this.initialize()
     const payloadPath = join(this.directory, `${id}.blob`)
     const receiptPath = join(this.directory, `${id}.receipt.blob`)
-    await persist(payloadPath, rawObject(bytes))
-    try { await persist(receiptPath, rawObject(Buffer.from(JSON.stringify(receipt), 'utf8'))) }
-    catch (error) { await unlink(payloadPath); throw error }
+    const payload = rawObject(bytes), metadata = rawObject(Buffer.from(JSON.stringify(receipt), 'utf8'))
+    const size = payload.length + metadata.length
+    if (this.#reservedBytes + size > 1024 ** 3 || this.#fileCount + 2 > 32768) {
+      throw serviceError('Evidence storage quota reached.', status.RESOURCE_EXHAUSTED)
+    }
+    this.#reservedBytes += size
+    this.#fileCount += 2
+    try {
+      await persist(payloadPath, payload)
+      try { await persist(receiptPath, metadata) }
+      catch (error) { await unlink(payloadPath); throw error }
+    } catch (error) {
+      this.#reservedBytes -= size
+      this.#fileCount -= 2
+      throw error
+    }
     this.#track(payloadPath)
     this.#track(receiptPath)
     return receipt
@@ -66,7 +83,16 @@ export class EvidenceStore {
     if (names.some(name => name.endsWith('.bin') || name.endsWith('.json') || name.endsWith('.zst'))) {
       throw new Error('Unsupported evidence storage format; use a new evidence directory.')
     }
-    for (const name of names.filter(entry => entry.endsWith('.blob'))) this.#track(join(this.directory, name))
+    for (const name of names.filter(entry => entry.endsWith('.blob'))) {
+      const path = join(this.directory, name), file = await open(path, 'r')
+      try {
+        const header = Buffer.alloc(16)
+        const { bytesRead } = await file.read(header, 0, 16, 0)
+        this.#reservedBytes += (await file.stat()).size
+        this.#fileCount++
+        if (bytesRead === 16 && header.readUInt32LE(8) === 0) this.#track(path)
+      } finally { await file.close() }
+    }
   }
 
   #track(path: string): void { this.maintenance?.track(path, current => coolStoredObject(path, current)) }

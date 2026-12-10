@@ -24,7 +24,7 @@ interface Continuation {
   resume: ResumePoint
 }
 
-let continuation: Continuation | undefined
+const continuations = new Map<string, Continuation>()
 
 /** Metadata-only, caller-scoped query. Pairing remains a declared device identity, not an employee. */
 export async function queryAudit(directory: string, clientId: string, projectId: string, taskId: string, limit: number, cursor: string, touch?: (path: string) => void) {
@@ -49,6 +49,7 @@ export async function queryAudit(directory: string, clientId: string, projectId:
     let hasMore = false
     let cursorFound = after === ''
     const scope = JSON.stringify([directory, clientId, projectId, taskId])
+    const continuation = continuations.get(scope)
     const prior = continuation?.scope === scope && continuation.cursor === after ? continuation : undefined
     const segments: Continuation['segments'] = new Map()
     let resume: ResumePoint | undefined
@@ -122,7 +123,14 @@ export async function queryAudit(directory: string, clientId: string, projectId:
       } finally { await file.close() }
     }
     if (!cursorFound) throw new AuditQueryError('stale_cursor')
-    continuation = resume ? { scope, cursor: lastKey, resume, segments } : undefined
+    continuations.delete(scope)
+    if (resume) {
+      continuations.set(scope, { scope, cursor: lastKey, resume, segments })
+      if (continuations.size > 16) {
+        const oldest = continuations.keys().next()
+        if (!oldest.done) continuations.delete(oldest.value)
+      }
+    }
     return { events_json: items,
       next_cursor: hasMore ? Buffer.from(JSON.stringify({ client_id: clientId, project_id: projectId, task_id: taskId, key: lastKey })).toString('base64url') : '',
       incomplete_tail: incompleteTail, integrity: 'local_hash_chains_checked_not_externally_anchored',

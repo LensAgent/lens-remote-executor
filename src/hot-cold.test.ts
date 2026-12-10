@@ -248,7 +248,7 @@ test('completed evidence and audit work leaves the queue and later audit writes 
   assert.equal(maintenance.pendingCount, 0)
   assert.equal((await query(join(directory, 'audit'), maintenance)).events_json.length, 2)
   await new EvidenceStore(store.directory, maintenance).initialize()
-  assert.equal(maintenance.pendingCount, 2)
+  assert.equal(maintenance.pendingCount, 0)
   clock.now = 90
   await maintenance.runDue()
   assert.equal(maintenance.pendingCount, 0, 'already cold objects are retired after restart too')
