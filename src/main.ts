@@ -131,8 +131,8 @@ const grants = new ExecutionGrants(access, async (principal, roots, fullAccess, 
   if (directoryPolicy) for (const action of actions) for (const root of canonical) scopedFiles(principal, action, { full_access: fullAccess }).checkPermissions(root)
   return canonical
 })
-access.onRevoked = clientId => grants.revokeOwner(clientId)
-if (directoryPolicy) directoryPolicy.onChanged = () => grants.close()
+access.onRevoked = (clientId, forgetScopes) => grants.revokeOwner(clientId, forgetScopes)
+if (directoryPolicy) directoryPolicy.onChanged = () => grants.policyChanged()
 const auditDirectory = resolve(process.env.EXECUTOR_AUDIT_DIR ?? 'audit')
 const audit = await AuditLog.create(auditDirectory, maintenance)
 const evidence = new EvidenceStore(resolve(process.env.EXECUTOR_EVIDENCE_DIR ?? 'evidence'), maintenance)

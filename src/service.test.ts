@@ -67,7 +67,7 @@ test('service pairs, grants a workspace search and drains through the Shutdown R
     await rpc('RevokeScope', { scope_id: 'fixture', scope_epoch: 1 })
     const grant = await rpc('InstallGrant', { scope_id: 'fixture', scope_epoch: 1, executor_boot_id: identity.executor_boot_id,
       core_boot_id: 'fixture-boot', run_id: 'run', workspace_id: 'workspace', workspace_paths: [workspace],
-      allowed_actions: ['Grep', 'ListShells', 'RunCommand'], expires_at_ms: Date.now() + 20000 })
+      allowed_actions: ['Grep', 'ListShells', 'RunCommand'], ttl_ms: 20000 })
     metadata.set('x-lens-grant-id', String(grant.grant_id))
     const catalog = await rpc('ListShells', { workspace_id: 'workspace', workspace_paths: [workspace] })
     const selected = (catalog.shells as { kind: string; executable: string }[]).find(shell => shell.kind === 'custom')

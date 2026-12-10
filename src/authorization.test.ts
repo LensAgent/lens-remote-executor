@@ -90,7 +90,7 @@ test('grants bind owner, resource, action, boot and synchronized scope and cance
   const principal = await pair()
   const grants = new ExecutionGrants(access, (_principal, roots) => Promise.resolve(roots))
   t.after(() => grants.close())
-  const input = { scope_id: 'client-scope', scope_epoch: 3, core_boot_id: 'core-boot', executor_boot_id: grants.bootId, run_id: 'run-one', project_id: 'project-one', task_id: 'task-one', workspace_id: 'workspace-one', workspace_paths: [root], allowed_actions: ['ReadFile'], expires_at_ms: Date.now() + 20000 }
+  const input = { scope_id: 'client-scope', scope_epoch: 3, core_boot_id: 'core-boot', executor_boot_id: grants.bootId, run_id: 'run-one', project_id: 'project-one', task_id: 'task-one', workspace_id: 'workspace-one', workspace_paths: [root], allowed_actions: ['ReadFile'], ttl_ms: 20000 }
   await assert.rejects(grants.install(principal, input), /SCOPE_NOT_SYNCHRONIZED/u)
   grants.revoke(principal, 'client-scope', 3)
   const installed = await grants.install(principal, input)
@@ -112,7 +112,7 @@ test('grants bind owner, resource, action, boot and synchronized scope and cance
   const result = grants.revoke(principal, 'client-scope', 4)
   assert.equal(result.cancelled_operations, 1)
   assert.equal(controller.signal.aborted, true)
-  assert.throws(() => grants.renew(principal, { grant_id: grant.id, scope_epoch: 3, expires_at_ms: Date.now() + 20000 }), /GRANT_INVALID/u)
+  assert.throws(() => grants.renew(principal, { grant_id: grant.id, scope_epoch: 3, ttl_ms: 20000 }), /GRANT_INVALID/u)
   await assert.rejects(grants.install(principal, input), /SCOPE_NOT_SYNCHRONIZED/u)
   assert.throws(() => grants.revoke(principal, 'client-scope', 3), /SCOPE_VERSION_STALE/u)
   assert.equal(access.authenticate(metadata).state, 'active')
@@ -124,11 +124,11 @@ test('an expired lease cannot be renewed or reset by a delayed absolute deadline
   const grants = new ExecutionGrants(access, (_principal, roots) => Promise.resolve(roots))
   t.after(() => grants.close())
   grants.revoke(principal, 'scope', 0)
-  const installed = await grants.install(principal, { scope_id: 'scope', scope_epoch: 0, core_boot_id: 'boot', executor_boot_id: grants.bootId, run_id: 'run', allowed_actions: ['ReadFile'], workspace_paths: [], expires_at_ms: Date.now() + 10000 })
+  const installed = await grants.install(principal, { scope_id: 'scope', scope_epoch: 0, core_boot_id: 'boot', executor_boot_id: grants.bootId, run_id: 'run', allowed_actions: ['ReadFile'], workspace_paths: [], ttl_ms: 10000 })
   const grant = grants.get(principal, String(installed.grant_id))
   const controller = new AbortController(); grants.bind(grant, 'ReadFile', {}, controller)
   grant.deadline = performance.now() - 1
-  assert.throws(() => grants.renew(principal, { grant_id: grant.id, scope_epoch: 0, expires_at_ms: Date.now() + 10000 }), /GRANT_EXPIRED/u)
+  assert.throws(() => grants.renew(principal, { grant_id: grant.id, scope_epoch: 0, ttl_ms: 10000 }), /GRANT_EXPIRED/u)
   grants.close()
   assert.equal(controller.signal.aborted, true)
 })

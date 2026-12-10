@@ -67,7 +67,7 @@ export class ExecutorAccess {
   #digest = ''
   #available = false
   #reloadTail: Promise<void> = Promise.resolve()
-  onRevoked: (clientId: string) => void = () => undefined
+  onRevoked: (clientId: string, forgetScopes?: boolean) => void = () => undefined
 
   private constructor(readonly path: string) {}
 
@@ -99,7 +99,7 @@ export class ExecutorAccess {
         const next = new Map(parsePairDocument(source).clients.map(entry => [entry.client_id, entry]))
         for (const [id, old] of this.#records) {
           const current = next.get(id)
-          if (old.state === 'active' && (current?.state !== 'active' || !current.isVerified || current.credentialHash !== old.credentialHash || current.auth_epoch !== old.auth_epoch || current.policy_revision !== old.policy_revision || JSON.stringify(current.permissions) !== JSON.stringify(old.permissions) || JSON.stringify(current.project_ids) !== JSON.stringify(old.project_ids))) this.onRevoked(id)
+          if (old.state === 'active' && (current?.state !== 'active' || !current.isVerified || current.credentialHash !== old.credentialHash || current.auth_epoch !== old.auth_epoch || current.policy_revision !== old.policy_revision || JSON.stringify(current.permissions) !== JSON.stringify(old.permissions) || JSON.stringify(current.project_ids) !== JSON.stringify(old.project_ids))) this.onRevoked(id, !current || current.state !== 'active' || current.credentialHash !== old.credentialHash)
         }
         this.#records = next; this.#digest = hash; this.#available = true
       } catch (error) {

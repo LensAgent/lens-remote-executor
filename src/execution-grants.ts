@@ -28,7 +28,6 @@ export interface ExecutionGrant {
   readonly actions: readonly string[]
   readonly fullAccess: boolean
   readonly protectedResources: readonly ProtectedResource[]
-  expiresAt: number
   deadline: number
   timer: NodeJS.Timeout
   readonly controllers: Set<AbortController>
@@ -37,6 +36,7 @@ export interface ExecutionGrant {
 /** Ephemeral grants are fenced by this boot; each scope must be synchronized before installation. */
 export class ExecutionGrants {
   readonly bootId = randomUUID()
+  #policyGeneration = 0
   #grants = new Map<string, ExecutionGrant>()
   #scopes = new Map<string, number>()
   constructor(readonly access: ExecutorAccess, readonly validateRoots: (principal: PairRecord, roots: readonly string[], fullAccess: boolean, actions: readonly string[]) => Promise<readonly string[]>) {}
@@ -46,14 +46,15 @@ export class ExecutionGrants {
     const scopeId = required(request.scope_id), scopeEpoch = version(request.scope_epoch)
     this.#checkScope(principal.client_id, scopeId, scopeEpoch)
     const projectId = optional(request.project_id)
-    if (projectId && !principal.project_ids.includes('*') && !principal.project_ids.includes(projectId)) throw denied('PROJECT_NOT_AUTHORIZED')
+    if (!principal.project_ids.includes('*') && (!projectId || !principal.project_ids.includes(projectId))) throw denied('PROJECT_NOT_AUTHORIZED')
     const actions = list(request.allowed_actions)
     if (actions.length === 0 || actions.some(action => !principal.permissions.includes(RPC_PERMISSIONS[action] ?? ''))) throw denied('EXECUTOR_ACTION_DENIED')
     if (actions.includes('CreateWorktree') && !principal.permissions.includes('file.write')) throw denied('EXECUTOR_ACTION_DENIED')
     if (actions.includes('GetWorktreeStatus') && !principal.permissions.includes('file.read')) throw denied('EXECUTOR_ACTION_DENIED')
     const fullAccess = request.full_access === true
     if (fullAccess && !principal.permissions.includes('host.full_access')) throw denied('EXECUTOR_FULL_ACCESS_DENIED')
-    const expiresAt = expiry(request.expires_at_ms)
+    const ttl = duration(request.ttl_ms)
+    const generation = this.#policyGeneration
     const protectedFiles = list(request.protected_paths ?? []), protectedDirectories = list(request.protected_directories ?? [])
     if (protectedFiles.length + protectedDirectories.length > 256 || [...protectedFiles, ...protectedDirectories].some(path => !isAbsolute(path) || path.length > 4096)) throw denied('PROTECTED_RESOURCE_INVALID')
     const protectedResources = await resolveProtectedResources([
@@ -63,12 +64,12 @@ export class ExecutionGrants {
     const roots = await this.validateRoots(principal, list(request.workspace_paths), fullAccess, actions)
     this.access.current(principal.client_id, principal.auth_epoch)
     this.#checkScope(principal.client_id, scopeId, scopeEpoch)
-    if (expiresAt <= Date.now()) throw denied('GRANT_EXPIRED')
+    if (generation !== this.#policyGeneration) throw denied('POLICY_CHANGED')
     if (this.#grants.size >= 4096) throw serviceError('Grant capacity reached.', grpc.status.RESOURCE_EXHAUSTED)
     const id = randomUUID()
     const grant: ExecutionGrant = { id, owner: principal.client_id, ownerEpoch: principal.auth_epoch, coreBootId: required(request.core_boot_id), scopeId, scopeEpoch,
       runId: required(request.run_id), projectId, taskId: optional(request.task_id), agentId: optional(request.agent_id), workspaceId: optional(request.workspace_id), roots, actions, fullAccess,
-      protectedResources, expiresAt, deadline: performance.now() + expiresAt - Date.now(), timer: setTimeout(() => this.#remove(id), Math.max(0, expiresAt - Date.now())), controllers: new Set() }
+      protectedResources, deadline: performance.now() + ttl, timer: setTimeout(() => this.#remove(id), ttl), controllers: new Set() }
     grant.timer.unref()
     this.#grants.set(id, grant)
     return this.#response(grant)
@@ -76,11 +77,12 @@ export class ExecutionGrants {
   renew(principal: PairRecord, request: Value, coreBootId?: string): Value {
     const grant = this.get(principal, required(request.grant_id), coreBootId)
     if (version(request.scope_epoch) !== grant.scopeEpoch) throw denied('SCOPE_REVOKED')
-    const expiresAt = expiry(request.expires_at_ms)
-    if (expiresAt <= grant.expiresAt) return this.#response(grant)
-    grant.expiresAt = expiresAt; grant.deadline = performance.now() + expiresAt - Date.now()
+    const ttl = duration(request.ttl_ms)
+    const deadline = performance.now() + ttl
+    if (deadline <= grant.deadline) return this.#response(grant)
+    grant.deadline = deadline
     clearTimeout(grant.timer)
-    grant.timer = setTimeout(() => this.#remove(grant.id), Math.max(0, expiresAt - Date.now()))
+    grant.timer = setTimeout(() => this.#remove(grant.id), ttl)
     grant.timer.unref()
     return this.#response(grant)
   }
@@ -96,7 +98,14 @@ export class ExecutionGrants {
     }
     return { executor_boot_id: this.bootId, scope_epoch: epoch, cancelled_operations: cancelled }
   }
-  revokeOwner(owner: string): void { for (const grant of this.#grants.values()) if (grant.owner === owner) this.#remove(grant.id) }
+  revokeOwner(owner: string, forgetScopes = false): void {
+    for (const grant of this.#grants.values()) if (grant.owner === owner) this.#remove(grant.id)
+    if (forgetScopes) for (const key of this.#scopes.keys()) if (key.startsWith(`${owner}\n`)) this.#scopes.delete(key)
+  }
+  policyChanged(): void {
+    this.#policyGeneration++
+    for (const id of this.#grants.keys()) this.#remove(id)
+  }
   get(principal: PairRecord, id: string, coreBootId?: string): ExecutionGrant {
     const grant = this.#grants.get(id)
     if (!grant || grant.owner !== principal.client_id) throw denied('GRANT_INVALID')
@@ -111,7 +120,7 @@ export class ExecutionGrants {
     if (method && (!grant.actions.includes(method) || !principal.permissions.includes(RPC_PERMISSIONS[method] ?? ''))) throw denied('EXECUTOR_ACTION_DENIED')
     if (method === 'CreateWorktree' && !principal.permissions.includes('file.write')) throw denied('EXECUTOR_ACTION_DENIED')
     if (method === 'GetWorktreeStatus' && !principal.permissions.includes('file.read')) throw denied('EXECUTOR_ACTION_DENIED')
-    if (grant.projectId && !principal.project_ids.includes('*') && !principal.project_ids.includes(grant.projectId)) throw denied('PROJECT_NOT_AUTHORIZED')
+    if (!principal.project_ids.includes('*') && (!grant.projectId || !principal.project_ids.includes(grant.projectId))) throw denied('PROJECT_NOT_AUTHORIZED')
     if (grant.fullAccess && !principal.permissions.includes('host.full_access')) throw denied('EXECUTOR_FULL_ACCESS_DENIED')
   }
   bind(grant: ExecutionGrant, method: string, request: Value, controller: AbortController): { readonly request: Value; readonly release: () => void } {
@@ -120,7 +129,7 @@ export class ExecutionGrants {
     if (request.workspace_id && request.workspace_id !== grant.workspaceId) throw denied('WORKSPACE_NOT_AUTHORIZED')
     if (request.project_id && request.project_id !== grant.projectId) throw denied('PROJECT_NOT_AUTHORIZED')
     if (request.task_id && request.task_id !== grant.taskId) throw denied('TASK_NOT_AUTHORIZED')
-    if ('workspace_paths' in request && grant.roots.length === 0) throw denied('WORKSPACE_NOT_AUTHORIZED')
+    if ('workspace_paths' in request && grant.roots.length === 0 && method !== 'OpenInFileManager') throw denied('WORKSPACE_NOT_AUTHORIZED')
     grant.controllers.add(controller)
     return { request: 'workspace_paths' in request ? { ...request, workspace_paths: grant.roots } : request, release: () => { grant.controllers.delete(controller) } }
   }
@@ -134,15 +143,14 @@ export class ExecutionGrants {
     this.#grants.delete(id); clearTimeout(grant.timer)
     for (const controller of grant.controllers) controller.abort(new Error('Execution authorization expired or was revoked.'))
   }
-  #response(grant: ExecutionGrant): Value { return { grant_id: grant.id, executor_boot_id: this.bootId, expires_at_ms: grant.expiresAt } }
+  #response(grant: ExecutionGrant): Value { return { grant_id: grant.id, executor_boot_id: this.bootId, ttl_ms: Math.max(0, Math.ceil(grant.deadline - performance.now())) } }
 }
 function denied(code: string): grpc.ServiceError { return serviceError(code, grpc.status.PERMISSION_DENIED) }
 function required(value: unknown): string { if (typeof value !== 'string' || !value || value.length > 256) throw serviceError('Invalid authorization identity.', grpc.status.INVALID_ARGUMENT); return value }
 function optional(value: unknown): string { return value === undefined || value === '' ? '' : required(value) }
 function version(value: unknown): number { if (!Number.isSafeInteger(value) || Number(value) < 0) throw serviceError('Invalid authorization version.', grpc.status.INVALID_ARGUMENT); return Number(value) }
 function list(value: unknown): readonly string[] { if (!Array.isArray(value) || value.some(item => typeof item !== 'string')) throw serviceError('Invalid authorization scope.', grpc.status.INVALID_ARGUMENT); return value as string[] }
-function expiry(value: unknown): number {
-  const now = Date.now()
-  if (!Number.isSafeInteger(value) || Number(value) <= now || Number(value) > now + 30000) throw denied('GRANT_EXPIRY_INVALID')
+function duration(value: unknown): number {
+  if (!Number.isSafeInteger(value) || Number(value) <= 0 || Number(value) > 30000) throw denied('GRANT_EXPIRY_INVALID')
   return Number(value)
 }
