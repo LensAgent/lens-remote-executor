@@ -89,6 +89,7 @@ const fileContext = new AsyncLocalStorage<WorkspaceFiles>()
 const pairPath = resolve(process.env.EXECUTOR_PAIR_PATH ?? 'config/pair.json')
 const protectedResources = await resolveProtectedResources([
   { path: pairPath, kind: 'file' },
+  ...['', '-journal', '-wal', '-shm'].map(suffix => ({ path: `${pairPath}.lock.sqlite${suffix}`, kind: 'file' as const })),
   { path: `${pairPath}.lock`, kind: 'directory' },
   { path: `${pairPath}.lock.reaper`, kind: 'directory' },
   { path: `${pairPath}.staging`, kind: 'directory' },

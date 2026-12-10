@@ -1,7 +1,7 @@
 import { RequestError } from './request-error.js'
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { unlinkSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
 import { access, mkdir, open, readFile, readdir, unlink } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { writeAtomic } from './filesystem.js'
@@ -192,35 +192,15 @@ export class FileHistory {
 
   async lock(): Promise<void> {
     await mkdir(this.stateRoot, { recursive: true })
-    const path = resolve(this.stateRoot, 'executor.lock')
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      try {
-        const handle = await open(path, 'wx')
-        try {
-          await handle.writeFile(`${process.pid}\n`, 'utf8')
-        } finally {
-          await handle.close()
-        }
-        process.once('exit', () => {
-          try {
-            unlinkSync(path)
-          } catch {
-            // Best effort: a leftover lock is detected as stale by pid on the next start.
-          }
-        })
-        return
-      } catch (error) {
-        if (!conflict(error)) throw error
-        const owner = Number.parseInt((await read(path))?.toString('utf8') ?? '', 10)
-        if (Number.isSafeInteger(owner) && owner > 0 && alive(owner)) {
-          throw new Error(`Another Executor (pid ${owner}) already owns ${this.stateRoot}. Set EXECUTOR_STATE_DIR to a different directory.`)
-        }
-        // The recorded pid is gone, so the previous process died without cleaning up. Reusing a pid
-        // is possible in theory; delete ${path} by hand if this ever guesses wrong.
-        await remove(path)
-      }
+    const lock = new DatabaseSync(resolve(this.stateRoot, 'executor.lock.sqlite'))
+    try {
+      lock.exec('BEGIN EXCLUSIVE')
+    } catch (error) {
+      lock.close()
+      if (error instanceof Error && 'errcode' in error && error.errcode === 5) throw new Error('Another Executor owns this state directory.')
+      throw error
     }
-    throw new Error(`Could not acquire the Executor state lock at ${path}.`)
+    process.once('exit', () => lock.close())
   }
 
   // Collapses requests that are already running for the same Call. replay() handles a retry that
@@ -951,9 +931,6 @@ function missing(error: unknown): boolean {
   return code(error) === 'ENOENT'
 }
 
-function conflict(error: unknown): boolean {
-  return code(error) === 'EEXIST'
-}
 
 function code(error: unknown): string | undefined {
   return typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string' ? error.code : undefined
@@ -969,11 +946,3 @@ async function exists(path: string): Promise<boolean> {
 }
 
 // EPERM means the process exists but belongs to another user, which still counts as alive.
-function alive(pid: number): boolean {
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (error) {
-    return code(error) === 'EPERM'
-  }
-}
