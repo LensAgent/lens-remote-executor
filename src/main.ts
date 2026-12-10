@@ -14,7 +14,7 @@ import { AuditLog } from './audit.js'
 import { queryAudit, AuditQueryError } from './audit-query.js'
 import { loopbackPeer } from './access-policy.js'
 import { ExecutorAccess, claimedClient, metadataText, type ClaimedClient, type PairRecord } from './authorization.js'
-import { ExecutionGrants, type ExecutionGrant } from './execution-grants.js'
+import { ExecutionGrants, RPC_PERMISSIONS, type ExecutionGrant } from './execution-grants.js'
 import { WorkspaceFiles, ResourceBoundaryError, writeAtomic, resolveProtectedResources, type IgnoreStatus, type PlannedChange } from './filesystem.js'
 import { EvidenceStore } from './evidence.js'
 import { IdleMaintenance } from './idle-maintenance.js'
@@ -48,7 +48,8 @@ const loaded = grpc.loadPackageDefinition(definition) as unknown as {
   lens: { executor: { v1: { Executor: { service: grpc.ServiceDefinition } } } }
 }
 const host = process.env.EXECUTOR_HOST ?? '127.0.0.1'
-const address = `${host}:${process.env.EXECUTOR_PORT ?? '50051'}`
+const listenHost = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host
+const address = `${listenHost.includes(':') ? `[${listenHost}]` : listenHost}:${process.env.EXECUTOR_PORT ?? '50051'}`
 const allowedParent = resolve(process.env.EXECUTOR_ALLOWED_PARENT_DIR ?? process.cwd())
 const businessMode = process.env.EXECUTOR_BUSINESS_MODE === 'true'
 const shellConfigPath = process.env.EXECUTOR_SHELL_CONFIG_PATH
@@ -56,7 +57,7 @@ const configuredShells = await loadShellConfig(shellConfigPath)
 const policyPath = process.env.EXECUTOR_DIRECTORY_POLICY_PATH
 const directoryPolicy = policyPath === undefined ? undefined : await DirectoryPolicy.load(policyPath, allowedParent)
 const localFolderConsent = process.env.EXECUTOR_LOCAL_FOLDER_CONSENT === 'true'
-if (localFolderConsent && (!['127.0.0.1', '::1', 'localhost'].includes(host) || businessMode || directoryPolicy || process.env.EXECUTOR_AUTO_VERIFY === 'true')) {
+if (localFolderConsent && (!['127.0.0.1', '::1', 'localhost'].includes(listenHost) || businessMode || directoryPolicy || process.env.EXECUTOR_AUTO_VERIFY === 'true')) {
   throw new Error('Local folder consent requires a loopback-only, verified desktop Executor without business mode or directory policy.')
 }
 const localGrantsPath = resolve(process.env.EXECUTOR_STATE_DIR ?? 'executor-state', 'local-folder-grants.json')
@@ -123,6 +124,7 @@ const authorizationContext = new AsyncLocalStorage<{ readonly grant: ExecutionGr
 const grants = new ExecutionGrants(access, async (principal, roots, fullAccess, actions) => {
   if (fullAccess && (directoryPolicy || localFolderConsent || businessMode)) throw serviceError('Full access is disabled by local policy.', grpc.status.PERMISSION_DENIED)
   for (const action of actions) {
+    if (localFolderConsent && RPC_PERMISSIONS[action] === 'process.execute') throw serviceError('Local folder consent does not authorize process execution.', grpc.status.PERMISSION_DENIED)
     if (businessMode) enforceBusinessPolicy(action, { full_access: fullAccess })
     if (directoryPolicy) directoryOperationPermissions(action, { full_access: fullAccess })
   }
@@ -154,7 +156,10 @@ server.addService(loaded.lens.executor.v1.Executor.service, {
   pairStart: control(call => access.start(call.metadata, call.getPeer())),
   pairConfirm: asyncControl(call => access.confirm(call.metadata, string(call.request.request_id))),
   pairStatus: control(call => access.status(call.metadata)),
-  installGrant: asyncControl(call => grants.install(access.authenticate(call.metadata), call.request)),
+  installGrant: asyncControl(call => {
+    if (stopping) throw serviceError('Executor is stopping.', grpc.status.UNAVAILABLE)
+    return grants.install(access.authenticate(call.metadata), call.request)
+  }),
   renewGrant: control(call => grants.renew(access.authenticate(call.metadata), call.request, metadataText(call.metadata, 'x-lens-core-boot-id'))),
   revokeScope: control(call => grants.revoke(access.authenticate(call.metadata), string(call.request.scope_id), Number(call.request.scope_epoch))),
   queryTaskAudit: unary(async (request, _signal, clientId) => {
@@ -350,12 +355,14 @@ function stopGracefully(): void {
   if (stopping) return
   stopping = true
   // The pair-file watcher holds no work open, but closing it keeps the shutdown tidy and symmetrical.
-  access.close()
-  directoryPolicy?.close()
-  grants.close()
   void drainServer(server, commandControllers, () => {
     process.stderr.write('EXECUTOR_SHUTDOWN_TIMEOUT: command cancellation requested; waiting for remaining operations to finish.\n')
-  }).then(() => maintenance.close()).then(() => audit.close()).then(() => process.exit(0), () => process.exit(1))
+  }).then(() => {
+    access.close()
+    directoryPolicy?.close()
+    grants.close()
+    return maintenance.close()
+  }).then(() => audit.close()).then(() => process.exit(0), () => process.exit(1))
 }
 
 /**
@@ -379,7 +386,7 @@ function control(handler: (call: UnaryCall) => ObjectValue): (call: UnaryCall, c
 }
 
 function asyncControl(handler: (call: UnaryCall) => Promise<ObjectValue>): (call: UnaryCall, callback: Callback) => void {
-  return (call, callback) => { void handler(call).then(response => callback(null, response), (error: unknown) => callback(asServiceError(error), null)) }
+  return (call, callback) => { void Promise.resolve().then(() => handler(call)).then(response => callback(null, response), (error: unknown) => callback(asServiceError(error), null)) }
 }
 
 function identitySummary(): ObjectValue {
@@ -509,9 +516,9 @@ function unary(handler: (request: ObjectValue, signal: AbortSignal, clientId?: s
           })
         }
         if (receipt !== undefined) response = { ...response, evidence: receipt }
-        if (audited && !await record({ event_type: 'rpc_completed', access_check_passed: true, ...(receipt === undefined ? {} : { evidence: receipt }) })) return
         if (grant) grants.assert(grant, method)
         controller.signal.throwIfAborted()
+        if (audited && !await record({ event_type: 'rpc_completed', access_check_passed: true, ...(receipt === undefined ? {} : { evidence: receipt }) })) return
         callback(null, response)
       } catch (error) {
         const denied = error instanceof ResourceBoundaryError || error instanceof BusinessPolicyError || error instanceof DirectoryPolicyError

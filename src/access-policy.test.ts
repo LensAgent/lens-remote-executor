@@ -10,7 +10,7 @@ import { loopbackPeer, qualifiesForAutoApproval } from './access-policy.ts'
  */
 describe('loopbackPeer', () => {
   it('accepts the forms grpc-js reports for a local peer', () => {
-    for (const peer of ['ipv4:127.0.0.1:54321', 'ipv6:[::1]:54321', '127.0.0.1:443', '[::1]:443', 'ipv4:127.1.2.3:9']) {
+    for (const peer of ['ipv4:127.0.0.1:54321', 'ipv6:[::1]:54321', '127.0.0.1:443', '[::1]:443', 'ipv4:127.1.2.3:9', '::1:54321', '::ffff:127.0.0.1:54321']) {
       assert.equal(loopbackPeer(peer), true, peer)
     }
   })

@@ -14,7 +14,6 @@
 export function loopbackPeer(peer: string): boolean {
   // grpc-js reports a peer as `ipv4:127.0.0.1:54321`, `ipv6:[::1]:54321` or `unix:<path>`.
   const withoutScheme = peer.replace(/^ipv[46]:/u, '')
-  if (withoutScheme === peer && !/^\d|^\[/u.test(peer)) return false
   const closing = withoutScheme.indexOf(']')
   const host = withoutScheme.startsWith('[') && closing > 0
     ? withoutScheme.slice(1, closing)
