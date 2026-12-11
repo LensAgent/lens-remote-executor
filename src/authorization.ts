@@ -42,10 +42,10 @@ export function claimedClient(metadata: grpc.Metadata): ClaimedClient | null {
   if (kind === 'native') {
     const compact = metadataText(metadata, 'x-lens-client-mac').toLowerCase().replaceAll('-', '').replaceAll(':', '')
     if (!/^[a-f0-9]{12}$/u.test(compact)) return null
-    const mac = compact.match(/.{2}/gu)?.join(':') ?? ''
+    const mac = compact.replace(/(..)(?=.)/gu, '$1:')
     const hardwareId = metadataText(metadata, 'x-lens-hardware-id')
-    if (!hardwareId || hardwareId.length > 4096 || mac.length > 256) return null
-    return { clientId: `sha256:${digest(`lens-client-id-v1\nkind=native\nmac=${mac}\nhardware_id_b64=${encoded(hardwareId)}`)}`, kind, mac: mac || null, hardwareId, browserFingerprint: null }
+    if (!hardwareId || hardwareId.length > 4096) return null
+    return { clientId: `sha256:${digest(`lens-client-id-v1\nkind=native\nmac=${mac}\nhardware_id_b64=${encoded(hardwareId)}`)}`, kind, mac, hardwareId, browserFingerprint: null }
   }
   if (kind === 'browser') {
     const fingerprint = metadataText(metadata, 'x-lens-browser-fingerprint')
@@ -129,7 +129,7 @@ export class ExecutorAccess {
     const client = claimedClient(metadata)
     if (!client || client.kind !== 'native') throw serviceError('A native Core identity is required.', grpc.status.INVALID_ARGUMENT)
     const record = this.#records.get(client.clientId)
-    if (record && !expiredPending(record) && !(record.state === 'pending' && record.credentialHash === null && record.request_id === null && record.request_expires_at === null && !record.auto_approve)) throw serviceError(record.state === 'revoked' ? 'CLIENT_REVOKED' : 'CLIENT_RECOVERY_REQUIRED', grpc.status.FAILED_PRECONDITION)
+    if (record && !canPairAgain(record)) throw serviceError(record.state === 'revoked' ? 'CLIENT_REVOKED' : 'CLIENT_RECOVERY_REQUIRED', grpc.status.FAILED_PRECONDITION)
     for (const [id, candidate] of this.#candidates) if (candidate.expiresAt <= Date.now()) this.#candidates.delete(id)
     const address = peer.replace(/:\d+$/u, '')
     if ([...this.#candidates.values()].filter(candidate => candidate.peer === address).length >= 8) throw serviceError('Too many pairing requests from this peer.', grpc.status.RESOURCE_EXHAUSTED)
@@ -152,8 +152,7 @@ export class ExecutorAccess {
     await withPairLock(this.path, async () => {
       const document = parsePairDocument(await readFile(this.path, 'utf8'))
       const current = document.clients.find(record => record.client_id === client.clientId)
-      const resetting = current?.state === 'pending' && current.credentialHash === null && current.request_id === null && current.request_expires_at === null && !current.auto_approve
-      if (current && !resetting && !expiredPending(current)) {
+      if (current && !canPairAgain(current)) {
         if (current.state === 'revoked') throw serviceError('CLIENT_REVOKED', grpc.status.PERMISSION_DENIED)
         if (current.request_id === requestId && matches(current.credentialHash, token)) return
         throw serviceError('CLIENT_RECOVERY_REQUIRED', grpc.status.FAILED_PRECONDITION)
@@ -178,7 +177,7 @@ export class ExecutorAccess {
     if (!client) throw serviceError('A Core identity is required.', grpc.status.INVALID_ARGUMENT)
     const record = this.#records.get(client.clientId)
     if (!record) return { client_id: client.clientId, status: 'unknown', auth_epoch: 0, policy_revision: 0 }
-    if (expiredPending(record) || (record.state === 'pending' && record.credentialHash === null && record.request_id === null && record.request_expires_at === null && !record.auto_approve)) return { client_id: client.clientId, status: 'reset', auth_epoch: record.auth_epoch, policy_revision: record.policy_revision }
+    if (canPairAgain(record)) return { client_id: client.clientId, status: 'reset', auth_epoch: record.auth_epoch, policy_revision: record.policy_revision }
     if (!matches(record.credentialHash, metadataText(metadata, 'x-lens-core-credential'))) return { client_id: client.clientId, status: record.state === 'revoked' ? 'revoked' : 'recovery_required', auth_epoch: record.auth_epoch, policy_revision: record.policy_revision }
     return { client_id: client.clientId, status: record.state, auth_epoch: record.auth_epoch, policy_revision: record.policy_revision }
   }
@@ -218,4 +217,9 @@ function parsePairDocument(source: string): PairDocument {
 
 function expiredPending(record: PairRecord): boolean {
   return record.state === 'pending' && record.request_expires_at !== null && Date.parse(record.request_expires_at) <= Date.now()
+}
+
+function canPairAgain(record: PairRecord): boolean {
+  return expiredPending(record) || (record.state === 'pending' && record.credentialHash === null
+    && record.request_id === null && record.request_expires_at === null && !record.auto_approve)
 }

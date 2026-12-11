@@ -18,7 +18,6 @@ interface ResumePoint {
 }
 
 interface Continuation {
-  scope: string
   cursor: string
   segments: Map<string, { stamp: string; incomplete: boolean }>
   resume: ResumePoint
@@ -50,7 +49,7 @@ export async function queryAudit(directory: string, clientId: string, projectId:
     let cursorFound = after === ''
     const scope = JSON.stringify([directory, clientId, projectId, taskId])
     const continuation = continuations.get(scope)
-    const prior = continuation?.scope === scope && continuation.cursor === after ? continuation : undefined
+    const prior = continuation?.cursor === after ? continuation : undefined
     const segments: Continuation['segments'] = new Map()
     let resume: ResumePoint | undefined
     let incompleteTail = false
@@ -125,7 +124,7 @@ export async function queryAudit(directory: string, clientId: string, projectId:
     if (!cursorFound) throw new AuditQueryError('stale_cursor')
     continuations.delete(scope)
     if (resume) {
-      continuations.set(scope, { scope, cursor: lastKey, resume, segments })
+      continuations.set(scope, { cursor: lastKey, resume, segments })
       if (continuations.size > 16) {
         const oldest = continuations.keys().next()
         if (!oldest.done) continuations.delete(oldest.value)

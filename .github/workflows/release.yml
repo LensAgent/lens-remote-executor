@@ -58,10 +58,10 @@ jobs:
       - name: Scan for secrets
         run: pnpm run secret-scan
       - name: Publish package
-        if: github.event_name == 'push' || inputs.publish == true
+        if: inputs.publish == true
         run: pnpm publish --ignore-scripts --access public --no-git-checks
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
       - name: Dry-run package publish
-        if: github.event_name == 'workflow_dispatch' && inputs.publish != true
+        if: inputs.publish != true
         run: pnpm publish --dry-run --ignore-scripts --access public --no-git-checks

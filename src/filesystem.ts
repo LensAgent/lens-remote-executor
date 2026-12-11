@@ -91,7 +91,7 @@ export class WorkspaceFiles {
       const existingParent = await nearestExisting(requested)
       const candidate = resolve(await realpath(existingParent), relative(existingParent, requested))
       this.#checkProtected(candidate)
-      if (!inside(parent, candidate) && !this.consentedRoots.some(root => inside(root, candidate))) throw new ResourceBoundaryError('Workspace path is outside the allowed parent.')
+      if (!containsDirectory(parent, candidate) && !this.consentedRoots.some(root => containsDirectory(root, candidate))) throw new ResourceBoundaryError('Workspace path is outside the allowed parent.')
       if (allowMissing && !createIfMissing && candidate !== await realpath(existingParent)) {
         if (this.allowedDirectories && !this.allowedDirectories.some(directory => directory.permissions.length > 0 && containsDirectory(directory.path, candidate))) throw new DirectoryPolicyError('Workspace is outside this Core client閳ユ獨 authorized directories.')
         roots.push(candidate)
@@ -108,7 +108,7 @@ export class WorkspaceFiles {
         }
       }
       const root = await realpath(candidate).catch(requestPathFailure)
-      if (!inside(parent, root) && !this.consentedRoots.some(allowed => inside(allowed, root))) throw new ResourceBoundaryError('Workspace path is outside the allowed parent.')
+      if (!containsDirectory(parent, root) && !this.consentedRoots.some(allowed => containsDirectory(allowed, root))) throw new ResourceBoundaryError('Workspace path is outside the allowed parent.')
       if (this.allowedDirectories && !this.allowedDirectories.some(directory => directory.permissions.length > 0 && containsDirectory(directory.path, root))) throw new DirectoryPolicyError('Workspace is outside this Core client閳ユ獨 authorized directories.')
       if (!(await stat(root).catch(requestPathFailure)).isDirectory()) throw new RequestError('Workspace path is invalid.')
       roots.push(root)
@@ -219,21 +219,24 @@ export class WorkspaceFiles {
     checkTextSize(path, content === undefined ? edits.reduce((size, edit) => size + Buffer.byteLength(edit.old_string) + Buffer.byteLength(edit.new_string), 0) : Buffer.byteLength(content))
     const target = await this.canonical(paths, path, fullAccess)
     let before: Buffer | null = null
+    let updated = content
     if (operation === 'create') {
       const exists = await lstat(target).then(() => true, (error: unknown) => { if (!missing(error)) throw error; return false })
       if (exists) fileError('FILE_ALREADY_EXISTS', path, 'create requires a target that does not exist.')
-    } else before = await editableBytes(target, path)
-    const after = operation === 'edit'
-      ? Buffer.from(literalEdits(path, fileText(before ?? Buffer.alloc(0), path), edits))
-      : Buffer.from(content ?? '', 'utf8')
+    } else {
+      const original = await readEditableFile(target, path)
+      before = original.bytes
+      if (operation === 'edit') updated = literalEdits(path, original.text, edits)
+    }
+    const after = Buffer.from(updated ?? '', 'utf8')
     return { path: target, root: await this.root(paths, target, fullAccess), before, after, unitsApplied: operation === 'edit' ? edits.length : 1 }
   }
 
   async planPatch(paths: readonly string[], path: string, patch: string, fullAccess: boolean): Promise<PlannedChange> {
     checkTextSize(path, Buffer.byteLength(patch))
     const target = await this.canonical(paths, path, fullAccess)
-    const before = await editableBytes(target, path)
-    const updated = contextualPatch(path, fileText(before, path), patch)
+    const { bytes: before, text } = await readEditableFile(target, path)
+    const updated = contextualPatch(path, text, patch)
     return { path: target, root: await this.root(paths, target, fullAccess), before, after: Buffer.from(updated.content), unitsApplied: updated.hunks }
   }
 
@@ -258,7 +261,7 @@ export class WorkspaceFiles {
   // outside every root.
   async root(paths: readonly string[], target: string, fullAccess: boolean): Promise<string> {
     const roots = fullAccess ? await rootsForFullAccess(paths) : (await this.validateRoots(paths)).paths
-    return roots.find((candidate) => inside(candidate, target)) ?? ''
+    return roots.find((candidate) => containsDirectory(candidate, target)) ?? ''
   }
 
   async browse(paths: readonly string[], path: string, fullAccess: boolean): Promise<{ readonly path: string; readonly entries: readonly FileEntry[] }> {
@@ -274,20 +277,20 @@ export class WorkspaceFiles {
     }
     const target = await realpath(resolve(parent, path || '.')).catch(requestPathFailure)
     this.checkPermissions(target)
-    if (!inside(parent, target)) throw new ResourceBoundaryError('Browse path is outside the allowed parent.')
+    if (!containsDirectory(parent, target)) throw new ResourceBoundaryError('Browse path is outside the allowed parent.')
     if (!(await stat(target)).isDirectory()) throw new RequestError('Browse path is not a directory.')
     return { parent, path: relative(parent, target).replaceAll(sep, '/'), entries: await entries(target) }
   }
 
   async *walk(paths: readonly string[], path: string, includeHidden: boolean, fullAccess: boolean, options: WalkOptions = {}): AsyncGenerator<WalkedFile> {
     const roots = fullAccess && isAbsolute(path) ? [resolve(path)] : (await this.validateRoots(paths)).paths
-    const selected = !fullAccess && isAbsolute(path) ? roots.filter((root) => inside(root, resolve(path))) : roots
+    const selected = !fullAccess && isAbsolute(path) ? roots.filter((root) => containsDirectory(root, resolve(path))) : roots
     if (selected.length === 0) throw new ResourceBoundaryError('Path escapes the Workspace.')
     for (const selectedRoot of selected) {
       options.signal?.throwIfAborted()
       const start = await this.existing([selectedRoot], path || '.', fullAccess)
-      const root = fullAccess && !inside(selectedRoot, start) ? start : selectedRoot
-      if (!fullAccess && !inside(root, start)) continue
+      const root = fullAccess && !containsDirectory(selectedRoot, start) ? start : selectedRoot
+      if (!fullAccess && !containsDirectory(root, start)) continue
       const info = await stat(start)
       if (info.isFile()) {
         options.onIgnoreStatus?.('explicit_file')
@@ -326,7 +329,7 @@ export class WorkspaceFiles {
       if (respectIgnore && isIgnored(active, child, entry.isDirectory())) continue
       try {
         const canonical = await realpath(child)
-        if (!inside(root, canonical)) throw new ResourceBoundaryError('Path escapes the Workspace.')
+        if (!containsDirectory(root, canonical)) throw new ResourceBoundaryError('Path escapes the Workspace.')
         if (this.#isProtected(canonical)) continue
         this.checkPermissions(canonical)
         if (entry.isDirectory()) yield* this.#walkDirectory(root, canonical, includeHidden, respectIgnore, active, signal)
@@ -360,7 +363,7 @@ export class WorkspaceFiles {
 
   #isProtected(path: string): boolean {
     return this.protectedResources.some(resource => {
-      if (resource.kind === 'directory') return inside(resource.path, path)
+      if (resource.kind === 'directory') return containsDirectory(resource.path, path)
       if (relative(resource.path, path) === '') return true
       return resource.kind === 'file_family' && path[resource.path.length] === '.' &&
         relative(resource.path, path.slice(0, resource.path.length)) === '' && relative(dirname(resource.path), dirname(path)) === ''
@@ -374,7 +377,7 @@ export class WorkspaceFiles {
   async existing(paths: readonly string[], path: string, fullAccess = false, checkPermissions = true): Promise<string> {
     const roots = fullAccess ? await rootsForFullAccess(paths) : (await this.validateRoots(paths)).paths
     const candidate = await realpath(resolvePath(roots, path)).catch(requestPathFailure)
-    if (!fullAccess && !roots.some((root) => inside(root, candidate))) throw new ResourceBoundaryError('Path escapes the Workspace.')
+    if (!fullAccess && !roots.some((root) => containsDirectory(root, candidate))) throw new ResourceBoundaryError('Path escapes the Workspace.')
     if (checkPermissions) this.checkPermissions(candidate)
     return candidate
   }
@@ -384,7 +387,7 @@ export class WorkspaceFiles {
     const candidate = resolvePath(roots, path)
     const existingParent = await nearestExisting(dirname(candidate))
     const resolvedParent = await realpath(existingParent)
-    if (!fullAccess && !roots.some((root) => inside(root, resolvedParent))) throw new ResourceBoundaryError('Path escapes the Workspace.')
+    if (!fullAccess && !roots.some((root) => containsDirectory(root, resolvedParent))) throw new ResourceBoundaryError('Path escapes the Workspace.')
     const canonicalTarget = resolve(resolvedParent, relative(existingParent, candidate))
     this.checkPermissions(canonicalTarget)
     return canonicalTarget
@@ -471,21 +474,11 @@ async function nearestExisting(path: string): Promise<string> {
   }
 }
 
-function inside(root: string, candidate: string): boolean {
-  const relation = relative(root, candidate)
-  return relation === '' || (relation !== '..' && !relation.startsWith(`..${sep}`) && !isAbsolute(relation))
-}
-
 function missing(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT'
 }
 
-function fileText(bytes: Buffer, path: string): string {
-  try { return utf8Text(bytes) }
-  catch { return fileError('FILE_NOT_TEXT', path, 'Target must be a UTF-8 text file without binary data.') }
-}
-
-async function editableBytes(target: string, path: string): Promise<Buffer> {
+async function readEditableFile(target: string, path: string): Promise<{ bytes: Buffer; text: string }> {
   let handle
   try { handle = await open(target, 'r') }
   catch (error) { if (missing(error)) fileError('FILE_NOT_FOUND', path, 'Target file does not exist.'); throw error }
@@ -503,8 +496,8 @@ async function editableBytes(target: string, path: string): Promise<Buffer> {
     checkTextSize(path, length)
     if (length !== info.size) throw new RequestError('File changed during edit planning; retry the operation.', 'conflict')
     const content = bytes.subarray(0, length)
-    fileText(content, path)
-    return content
+    try { return { bytes: content, text: utf8Text(content) } }
+    catch { return fileError('FILE_NOT_TEXT', path, 'Target must be a UTF-8 text file without binary data.') }
   } finally { await handle.close() }
 }
 

@@ -5,7 +5,6 @@ import { drainServer } from './shutdown.ts'
 test('shutdown grace cancels commands but waits for remaining RPC work without claiming completion', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const command = new AbortController()
-  const file = new AbortController()
   let finish: (error?: Error) => void = () => { throw new Error('drain has not started') }
   let timeouts = 0
   let completed = false
@@ -15,7 +14,6 @@ test('shutdown grace cancels commands but waits for remaining RPC work without c
   assert.equal(command.signal.aborted, false)
   t.mock.timers.tick(1)
   assert.equal(command.signal.aborted, true)
-  assert.equal(file.signal.aborted, false)
   assert.equal(timeouts, 1)
   assert.equal(completed, false)
   finish()

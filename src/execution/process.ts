@@ -40,7 +40,6 @@ export function runProcess(
     let stderrBytes = 0
     let stdoutTruncated = false
     let stderrTruncated = false
-    let totalTruncated = false
     let timedOut = false
     let cancelled = false
     let startError: string | null = null
@@ -58,7 +57,6 @@ export function runProcess(
         stderrBytes += accepted
         stderrTruncated ||= accepted < chunk.byteLength
       }
-      totalTruncated ||= accepted < chunk.byteLength
     }
     child.stdout.on('data', (chunk: Buffer) => collect('stdout', chunk))
     child.stderr.on('data', (chunk: Buffer) => collect('stderr', chunk))
@@ -89,7 +87,7 @@ export function runProcess(
           durationMs: performance.now() - started,
           stdoutTruncated,
           stderrTruncated,
-          totalTruncated,
+          totalTruncated: stdoutTruncated || stderrTruncated,
           startError
         })
       })()

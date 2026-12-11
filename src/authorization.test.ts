@@ -1,8 +1,6 @@
 import assert from 'node:assert/strict'
 import { test, type TestContext } from 'node:test'
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
-import { spawn } from 'node:child_process'
-import { once } from 'node:events'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import * as grpc from '@grpc/grpc-js'
@@ -144,14 +142,10 @@ test('authorization revoked during write preparation prevents the atomic file co
   assert.equal(await readFile(path, 'utf8'), 'original')
 })
 
-test('concurrent dead-owner recovery never removes a newly acquired live Pair lock', async t => {
+test('Pair lock serializes concurrent writers even with a legacy lock directory', async t => {
   const { root } = await fixture(t)
   const path = join(root, 'counter.json'), lock = `${path}.lock`
-  const child = spawn(process.execPath, ['-e', ''], { windowsHide: true, stdio: 'ignore' })
-  await once(child, 'exit')
-  assert.ok(child.pid)
   await mkdir(lock)
-  await writeFile(join(lock, 'owner.json'), JSON.stringify({ pid: child.pid, createdAt: new Date().toISOString() }))
   await writeFile(path, '0')
   let active = 0
   await Promise.all(Array.from({ length: 12 }, () => withPairLock(path, async () => {

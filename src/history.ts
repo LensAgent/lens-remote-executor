@@ -287,13 +287,20 @@ export class FileHistory {
     if (!valid(callId)) throw new RequestError('Call id is invalid.')
     const repository = await this.#repository(workspaceId)
     const sequence = await this.#nextSequence(workspaceId, repository)
+    const blobs = new Map<string, Buffer>()
+    const register = (bytes: Buffer | null): string | null => {
+      if (bytes === null) return null
+      const oid = blobId(repository.hash, bytes)
+      blobs.set(oid, bytes)
+      return oid
+    }
     const files = changes.map((change, ordinal) => ({
       ordinal,
       absolutePath: change.absolutePath,
       rootPath: change.rootPath,
       existedBefore: change.before !== null,
-      beforeOid: change.before === null ? null : blobId(repository.hash, change.before),
-      afterOid: change.after === null ? null : blobId(repository.hash, change.after)
+      beforeOid: register(change.before),
+      afterOid: register(change.after)
     }))
     const record: ChangeRecord = {
       version: 3,
@@ -305,11 +312,6 @@ export class FileHistory {
       files,
       requestDigest: request?.digest ?? '',
       reply: request?.reply ?? null
-    }
-    const blobs = new Map<string, Buffer>()
-    for (const change of changes) {
-      if (change.before !== null) blobs.set(blobId(repository.hash, change.before), change.before)
-      if (change.after !== null) blobs.set(blobId(repository.hash, change.after), change.after)
     }
     await this.#write(repository, record, blobs)
     return record
@@ -797,7 +799,7 @@ async function openRepository(gitDir: string, create = true): Promise<Repository
 // Git's object id is the hash of "blob <byte length>\0" followed by the content, so the id of
 // content the Executor already holds is computable without spawning git.
 function blobId(hash: 'sha1' | 'sha256', bytes: Buffer): string {
-  return createHash(hash).update(Buffer.concat([Buffer.from(`blob ${bytes.byteLength}\0`, 'utf8'), bytes])).digest('hex')
+  return createHash(hash).update(`blob ${bytes.byteLength}\0`).update(bytes).digest('hex')
 }
 
 function previewText(bytes: Buffer | null): { readonly text: string; readonly binary: boolean; readonly truncated: boolean } {
