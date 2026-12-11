@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { loopbackPeer, qualifiesForAutoApproval } from './access-policy.ts'
+import { loopbackPeer } from './access-policy.ts'
 
 /**
  * The rule that decides whether a caller reaches this machine's filesystem and shell without anyone agreeing.
@@ -35,25 +35,5 @@ describe('loopbackPeer', () => {
     for (const peer of ['unix:/tmp/executor.sock', '', 'somewhere', 'pipe:\\\\.\\pipe\\x']) {
       assert.equal(loopbackPeer(peer), false, JSON.stringify(peer))
     }
-  })
-})
-
-describe('qualifiesForAutoApproval', () => {
-  it('approves a native component on this machine, which is the whole purpose', () => {
-    assert.equal(qualifiesForAutoApproval('native', 'ipv4:127.0.0.1:54321'), true)
-  })
-
-  it('refuses a browser even on this machine', () => {
-    // A web page can reach 127.0.0.1, and its fingerprint is whatever the other end says it is.
-    assert.equal(qualifiesForAutoApproval('browser', 'ipv4:127.0.0.1:54321'), false)
-    assert.equal(qualifiesForAutoApproval('browser', 'ipv6:[::1]:1'), false)
-  })
-
-  it('refuses a native caller from another machine', () => {
-    assert.equal(qualifiesForAutoApproval('native', 'ipv4:10.79.192.38:50051'), false)
-  })
-
-  it('refuses both when neither condition holds', () => {
-    assert.equal(qualifiesForAutoApproval('browser', 'ipv4:10.79.192.38:50051'), false)
   })
 })

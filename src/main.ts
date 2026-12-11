@@ -222,31 +222,13 @@ server.addService(loaded.lens.executor.v1.Executor.service, {
     const content = Object.hasOwn(request, 'content') ? text(request.content) : undefined
     const digest = requestDigest(['editFile', strings(request.workspace_paths), string(request.path), string(request.operation),
       JSON.stringify([content ?? null, edits]), request.full_access === true])
-    return history.once(string(request.workspace_id), string(request.call_id), digest, async () => {
-      const replayed = await history.replay(string(request.workspace_id), string(request.call_id), digest,
-        (path) => files.canonical(strings(request.workspace_paths), path, request.full_access === true))
-      if (replayed !== null) return replayed
-      const target = await files.canonical(strings(request.workspace_paths), string(request.path), request.full_access === true)
-      return history.serialize(target, async () => {
-        signal.throwIfAborted()
-        const planned = await files.planEdit(strings(request.workspace_paths), string(request.path), string(request.operation), content, edits, request.full_access === true)
-        return apply(request, planned, digest, mutationReceipt(request, planned), signal)
-      })
-    })
+    return mutateFile(request, digest, signal, () =>
+      files.planEdit(strings(request.workspace_paths), string(request.path), string(request.operation), content, edits, request.full_access === true))
   }),
   patchFile: unary(async (request, signal) => {
     const digest = requestDigest(['patchFile', strings(request.workspace_paths), string(request.path), string(request.patch), request.full_access === true])
-    return history.once(string(request.workspace_id), string(request.call_id), digest, async () => {
-      const replayed = await history.replay(string(request.workspace_id), string(request.call_id), digest,
-        (path) => files.canonical(strings(request.workspace_paths), path, request.full_access === true))
-      if (replayed !== null) return replayed
-      const target = await files.canonical(strings(request.workspace_paths), string(request.path), request.full_access === true)
-      return history.serialize(target, async () => {
-        signal.throwIfAborted()
-        const planned = await files.planPatch(strings(request.workspace_paths), string(request.path), string(request.patch), request.full_access === true)
-        return apply(request, planned, digest, mutationReceipt(request, planned), signal)
-      })
-    })
+    return mutateFile(request, digest, signal, () =>
+      files.planPatch(strings(request.workspace_paths), string(request.path), string(request.patch), request.full_access === true))
   }),
   describeCallHistory: unary(async (request) => {
     const roots = strings(request.workspace_paths)
@@ -540,6 +522,23 @@ function unary(handler: (request: ObjectValue, signal: AbortSignal, clientId?: s
       }
     })()
   }
+}
+
+async function mutateFile(request: ObjectValue, digest: string, signal: AbortSignal, plan: () => Promise<PlannedChange>): Promise<ReplyValue> {
+  const workspaceId = string(request.workspace_id)
+  const callId = string(request.call_id)
+  const roots = strings(request.workspace_paths)
+  const canonical = (path: string) => files.canonical(roots, path, request.full_access === true)
+  return history.once(workspaceId, callId, digest, async () => {
+    const replay = await history.replay(workspaceId, callId, digest, canonical)
+    if (replay !== null) return replay
+    const target = await canonical(string(request.path))
+    return history.serialize(target, async () => {
+      signal.throwIfAborted()
+      const planned = await plan()
+      return apply(request, planned, digest, mutationReceipt(request, planned), signal)
+    })
+  })
 }
 
 // Record before writing, then confirm: a crash between the two leaves a PREPARED record, and
