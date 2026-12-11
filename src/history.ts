@@ -114,11 +114,20 @@ export interface FileHistoryPreview {
   readonly targetExists: boolean
 }
 
+interface RevertTarget {
+  readonly path: string
+  rootPath: string
+  oid: string | null
+}
+
+function revertedFile({ path, oid }: RevertTarget): Omit<RevertedFile, 'callId'> {
+  return { path, action: oid === null ? 'deleted' : 'restored' }
+}
+
 interface Plan {
-  readonly ordered: readonly ChangeRecord[]
+  readonly ordered: readonly { record: ChangeRecord; files: readonly RevertTarget[] }[]
   readonly missing: readonly string[]
-  readonly target: ReadonlyMap<string, { readonly rootPath: string; readonly oid: string | null }>
-  readonly touched: ReadonlyMap<string, readonly string[]>
+  readonly target: ReadonlyMap<string, RevertTarget>
   readonly conflicts: readonly RevertConflict[]
 }
 
@@ -381,12 +390,12 @@ export class FileHistory {
     }
     const plan = await this.#plan(workspaceId, callIds, validate, (record, paths) => this.#statusOf(record, paths))
     const described = [
-      ...plan.ordered.map((record) => ({
+      ...plan.ordered.map(({ record, files }) => ({
         callId: record.callId,
         found: true,
         status: record.status,
         sequence: record.sequence,
-        paths: plan.touched.get(record.callId) ?? []
+        paths: files.map(file => file.path)
       })),
       ...plan.missing.map((callId) => ({ callId, found: false, status: '' as const, sequence: 0, paths: [] }))
     ]
@@ -418,7 +427,7 @@ export class FileHistory {
       revertable: plan.conflicts.length === 0 && plan.target.size > 0,
       calls: described,
       conflicts: plan.conflicts,
-      files: [...plan.target].map(([path, entry]) => ({ path, action: entry.oid === null ? 'deleted' as const : 'restored' as const })),
+      files: Array.from(plan.target.values(), revertedFile),
       ...(preview === undefined ? {} : { preview })
     }
   }
@@ -499,11 +508,15 @@ export class FileHistory {
       records.push({ record, paths })
     }
     const repository = await this.#repository(workspaceId)
-    const ordered = [...records].sort((left, right) => right.record.sequence - left.record.sequence)
-    const expected = new Map<string, string | null>()
-    const target = new Map<string, { readonly rootPath: string; readonly oid: string | null }>()
-    const touched = new Map<string, readonly string[]>()
-    for (const { record, paths } of ordered) {
+    records.sort((left, right) => right.record.sequence - left.record.sequence)
+    const target = new Map<string, RevertTarget>()
+    const touched = new Map<string, RevertTarget[]>()
+    const ordered: { record: ChangeRecord; files: RevertTarget[] }[] = []
+    for (const { record, paths } of records) {
+      // Repeated call ids retain their individual rows and share their file list.
+      const files = touched.get(record.callId) ?? []
+      touched.set(record.callId, files)
+      ordered.push({ record, files })
       for (const [index, file] of record.files.entries()) {
         // Re-validated against the Workspace roots as they are now, not as they were when the
         // record was written, and the confirmed path is what gets written: WorkspaceFiles stays the
@@ -516,15 +529,18 @@ export class FileHistory {
           conflicts.push({ callId: record.callId, path: file.absolutePath, reason: entry?.reason ?? 'outside_workspace' })
           continue
         }
-        if (!expected.has(path)) expected.set(path, await currentOid(repository.hash, path))
+        // All calls touching this path share its final destination. A null OID means
+        // the previous step deleted the file, so only the first step reads the disk.
+        const destination = target.get(path) ?? { path, rootPath: file.rootPath, oid: await currentOid(repository.hash, path) }
         if (record.status === 'UNKNOWN') conflicts.push({ callId: record.callId, path, reason: 'unresolved' })
-        else if (expected.get(path) !== file.afterOid) conflicts.push({ callId: record.callId, path, reason: 'content_changed' })
-        expected.set(path, file.beforeOid)
-        target.set(path, { rootPath: file.rootPath, oid: file.beforeOid })
-        touched.set(record.callId, [...touched.get(record.callId) ?? [], path])
+        else if (destination.oid !== file.afterOid) conflicts.push({ callId: record.callId, path, reason: 'content_changed' })
+        destination.oid = file.beforeOid
+        destination.rootPath = file.rootPath
+        target.set(path, destination)
+        files.push(destination)
       }
     }
-    return { ordered: ordered.map(entry => entry.record), missing, target, touched, conflicts }
+    return { ordered, missing, target, conflicts }
   }
 
   async #revert(
@@ -542,7 +558,7 @@ export class FileHistory {
       return { calls: [], conflicts: callIds.map((callId) => ({ callId, path: '', reason: 'no_history' as const })) }
     }
     const repository = await this.#repository(workspaceId)
-    const { ordered, target, touched, conflicts } = await this.#plan(workspaceId, callIds, validate, (record, paths) => this.#resolvePending(record, paths))
+    const { ordered, target, conflicts } = await this.#plan(workspaceId, callIds, validate, (record, paths) => this.#resolvePending(record, paths))
     // `force` waives content_changed and unresolved -- both are "the file is not what we recorded",
     // which is the user's call to override. It never waives containment or a changed target path.
     const blocked = conflicts.some((entry) => entry.reason === 'outside_workspace' || entry.reason === 'path_changed')
@@ -556,13 +572,11 @@ export class FileHistory {
       if (!locked.has(pathKey(path))) throw new Error('The history changed while the revert was being prepared; nothing was written.')
     }
     const changes: PendingChange[] = []
-    const actions = new Map<string, 'restored' | 'deleted'>()
-    for (const [absolutePath, entry] of target) {
+    for (const { path: absolutePath, rootPath, oid } of target.values()) {
       const before = await read(absolutePath)
-      const after = entry.oid === null ? null : await this.#object(repository, entry.oid)
-      if (entry.oid !== null && after === null) throw new Error('A recorded object is missing from the history store.')
-      changes.push({ absolutePath, rootPath: entry.rootPath, before, after })
-      actions.set(absolutePath, after === null ? 'deleted' : 'restored')
+      const after = oid === null ? null : await this.#object(repository, oid)
+      if (oid !== null && after === null) throw new Error('A recorded object is missing from the history store.')
+      changes.push({ absolutePath, rootPath, before, after })
     }
     const record = await this.#prepare(workspaceId, revertCallId, changes, null)
     try {
@@ -584,9 +598,9 @@ export class FileHistory {
     }
     await this.#restatus(record, 'COMMITTED')
     return {
-      calls: ordered.map((entry) => ({
-        callId: entry.callId,
-        files: (touched.get(entry.callId) ?? []).map((path) => ({ callId: entry.callId, path, action: actions.get(path) ?? 'restored' }))
+      calls: ordered.map(({ record, files }) => ({
+        callId: record.callId,
+        files: files.map(file => ({ callId: record.callId, ...revertedFile(file) }))
       })),
       conflicts
     }
