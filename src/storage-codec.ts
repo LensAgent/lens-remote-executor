@@ -61,11 +61,3 @@ function assertCompleteFrame(bytes: Uint8Array): void {
   }
   if (offset + 4 !== frame.length) throw new Error('A storage zstd frame is truncated or has trailing bytes.')
 }
-
-export function encodeJson(value: unknown): Buffer {
-  return encodeBytes(Buffer.from(JSON.stringify(value), 'utf8'))
-}
-
-export function decodeJson(bytes: Uint8Array): unknown {
-  return JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(decodeBytes(bytes))) as unknown
-}

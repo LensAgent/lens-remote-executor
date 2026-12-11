@@ -12,7 +12,7 @@ import { FileHistory } from './history.ts'
 import { WorkspaceFiles } from './filesystem.ts'
 import { RequestError } from './request-error.ts'
 import { IdleMaintenance } from './idle-maintenance.ts'
-import { encodeBytes, encodeJson } from './storage-codec.ts'
+import { encodeBytes } from './storage-codec.ts'
 
 async function setup(t: TestContext, maintenance?: IdleMaintenance) {
   const directory = await mkdtemp(join(tmpdir(), 'lens-history-'))
@@ -237,10 +237,10 @@ test('native history rejects zstd version 2 before reading or mutating its recor
   const raw = Buffer.from('previous zstd history')
   const record = await prepare('stored', null, raw)
   const compressedOid = git(['hash-object', '-w', '--stdin'], encodeBytes(raw)).toString().trim()
-  const metadata = encodeJson({ ...record, version: 2, files: [{ ...record.files[0],
+  const metadata = encodeBytes(Buffer.from(JSON.stringify({ ...record, version: 2, files: [{ ...record.files[0],
     afterOid: compressedOid, beforeSha256: null, beforeSize: null,
     afterSha256: createHash('sha256').update(raw).digest('hex'), afterSize: raw.length
-  }] })
+  }] })))
   const metaOid = git(['hash-object', '-w', '--stdin'], metadata).toString().trim()
   const tree = git(['mktree'], Buffer.from(`100644 blob ${compressedOid}\t0.after.zst\n100644 blob ${metaOid}\tmeta.json.zst\n`)).toString().trim()
   const commit = git(['-c', 'user.name=Storage Test', '-c', 'user.email=test@localhost', 'commit-tree', tree, '-m', 'zstd history']).toString().trim()
