@@ -1,4 +1,11 @@
 import { spawn, type ChildProcess } from 'node:child_process'
+import type { Writable } from 'node:stream'
+
+export interface ProcessObserver {
+  readonly interactive: boolean
+  ready(stdin: Writable | null, stop: () => void): void
+  output(stream: 'stdout' | 'stderr', chunk: Buffer, truncated: boolean): void
+}
 
 export interface ProcessResult {
   readonly exitCode: number
@@ -21,7 +28,8 @@ export function runProcess(
   timeoutMs: number,
   outputLimitBytes: number,
   signal?: AbortSignal,
-  environment: Readonly<Record<string, string>> = {}
+  environment: Readonly<Record<string, string>> = {},
+  observer?: ProcessObserver
 ): Promise<ProcessResult> {
   return new Promise((resolve) => {
     signal?.throwIfAborted()
@@ -30,7 +38,7 @@ export function runProcess(
       cwd,
       env: processEnvironment(environment),
       shell: false,
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: [observer?.interactive ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       windowsHide: true,
       detached: process.platform !== 'win32'
     })
@@ -48,6 +56,7 @@ export function runProcess(
     const collect = (stream: 'stdout' | 'stderr', chunk: Buffer): void => {
       const remaining = Math.max(0, outputLimitBytes - stdoutBytes - stderrBytes)
       const accepted = Math.min(remaining, chunk.byteLength)
+      observer?.output(stream, chunk.subarray(0, accepted), accepted < chunk.byteLength)
       if (stream === 'stdout') {
         if (accepted > 0) stdout.push(chunk.subarray(0, accepted))
         stdoutBytes += accepted
@@ -58,14 +67,17 @@ export function runProcess(
         stderrTruncated ||= accepted < chunk.byteLength
       }
     }
-    child.stdout.on('data', (chunk: Buffer) => collect('stdout', chunk))
-    child.stderr.on('data', (chunk: Buffer) => collect('stderr', chunk))
+    child.stdout?.on('data', (chunk: Buffer) => collect('stdout', chunk))
+    child.stderr?.on('data', (chunk: Buffer) => collect('stderr', chunk))
     child.once('error', (error) => { startError = error.message })
     const stop = (): void => { termination ??= terminateTree(child, closed) }
     const onAbort = (): void => {
       cancelled = true
       stop()
     }
+    // Writes report errors through their callbacks. A child may also close its input independently.
+    child.stdin?.on('error', () => child.stdin?.destroy())
+    child.once('spawn', () => observer?.ready(child.stdin, onAbort))
     signal?.addEventListener('abort', onAbort, { once: true })
     if (signal?.aborted === true) onAbort()
     const timeout = setTimeout(() => {
