@@ -253,8 +253,8 @@ server.addService(loaded.lens.executor.v1.Executor.service, {
     const result = await history.delete(string(request.workspace_id), strings(request.call_ids), () => { signal.throwIfAborted(); assertAuthorization() })
     return { deleted: result.deleted, missing: result.missing }
   }),
-  glob: unary(async (request, signal) => runSearch(signal, match => glob(request, signal, match))),
-  grep: unary(async (request, signal) => runSearch(signal, match => grep(request, signal, match))),
+  glob: unary(async (request, signal) => runSearch(signal, match => search('glob', request, signal, match))),
+  grep: unary(async (request, signal) => runSearch(signal, match => search('grep', request, signal, match))),
   runCommand: unary(async (request, signal) => processResponse(await command(request, signal))),
   listShells: unary(async (request, signal) => {
     await files.validateRoots(strings(request.workspace_paths))
@@ -575,59 +575,66 @@ function requestDigest(fields: readonly (string | boolean | readonly string[])[]
   return createHash('sha256').update(JSON.stringify(fields), 'utf8').digest('hex')
 }
 
-async function glob(request: ObjectValue, signal: AbortSignal, match: Match): Promise<ObjectValue> {
-  const matcher = wildcard(string(request.pattern))
+async function search(kind: 'glob' | 'grep', request: ObjectValue, signal: AbortSignal, match: Match): Promise<ObjectValue> {
+  const paths = strings(request.workspace_paths)
+  const fullAccess = request.full_access === true
+  const globs = kind === 'glob' ? [...strings(request.patterns), request.pattern] : [...strings(request.include), request.glob]
+  const include = globs.filter(Boolean).map(value => wildcard(string(value)))
+  const exclude = strings(request.exclude).map(value => wildcard(string(value)))
+  if (kind === 'glob' && !include.length) throw new RequestError('A glob pattern is required.')
+  if (include.length > 256 || exclude.length > 128) throw new RequestError('Too many search patterns.')
   const maximum = range(request.max_results, 1000, 1, 10000)
-  const matches: string[] = []
-  let truncated = false
-  const statuses = new Set<IgnoreStatus>()
-  let ignoredPath = false
-  for await (const file of files.walk(strings(request.workspace_paths), optionalString(request.path) ?? '.', request.include_hidden === true, request.full_access === true, {
-    respectIgnore: request.include_ignored !== true, signal, onIgnoreStatus: status => statuses.add(status), onIgnoredPath: () => { ignoredPath = true }
-  })) {
-    if (signal.aborted) throw signal.reason
-    if ((await match(matcher, file.relativePath)).length === 0) continue
-    if (matches.length === maximum) {
-      truncated = true
-      break
-    }
-    matches.push(file.absolutePath)
-  }
-  return { matches, count: matches.length, truncated, gitignore_status: ignoreStatus(statuses), gitignore_path_ignored: ignoredPath }
-}
-
-async function grep(request: ObjectValue, signal: AbortSignal, match: Match): Promise<ObjectValue> {
-  const expression = searchExpression(string(request.pattern), request.literal === true, request.case_insensitive === true)
-  const fileMatcher = optionalString(request.glob) === undefined ? null : wildcard(string(request.glob))
-  const maximum = range(request.max_results, 1000, 1, 10000)
-  const maxBytes = range(request.max_bytes_per_file, 1048576, 4, 10485760)
-  const matches: ObjectValue[] = []
-  // Reserve the response fields and conservatively include protobuf tags and varints per match.
+  const maxBytes = range(request.max_bytes_per_file, Infinity, 4, 10485760)
+  const mode = optionalString(request.output_mode) ?? 'content'
+  if (!['content', 'files', 'count'].includes(mode)) throw new RequestError('Unknown grep output_mode.')
+  const pattern = kind === 'grep' ? searchExpression(string(request.pattern), request.literal === true, request.case_insensitive === true, request.multiline === true) : null
+  const context = range(request.context, 0, 0, 100)
+  const before = range(request.before_context, request.before_context === 0 ? 0 : context, 0, 100)
+  const after = range(request.after_context, request.after_context === 0 ? 0 : context, 0, 100)
+  const matches: (string | ObjectValue)[] = []
+  const reasons = new Set<string>()
+  let count = 0
   let remainingBytes = maxMessageBytes - 256
-  let truncated = false
   const statuses = new Set<IgnoreStatus>()
   let ignoredPath = false
-  for await (const file of files.walk(strings(request.workspace_paths), optionalString(request.path) ?? '.', request.include_hidden === true, request.full_access === true, {
+  for await (const file of files.walk(paths, optionalString(request.path) ?? '.', request.include_hidden === true, fullAccess, {
     respectIgnore: request.include_ignored !== true, signal, onIgnoreStatus: status => statuses.add(status), onIgnoredPath: () => { ignoredPath = true }
   })) {
-    if (signal.aborted) throw signal.reason
-    if (fileMatcher !== null && (await match(fileMatcher, file.relativePath)).length === 0) continue
-    const content = await files.read(strings(request.workspace_paths), file.absolutePath, request.full_access === true, maxBytes, { signal })
-    truncated ||= content.truncated
-    if (content.content.includes('\0')) continue
-    const indices = await match(expression, content.content, true, maximum - matches.length + 1)
-    const lines = content.content.split(/\r?\n/u)
-    for (const index of indices) {
-      const line = lines[index] as string
-      const matchBytes = Buffer.byteLength(file.absolutePath) + Buffer.byteLength(line) + 32
-      if (matches.length === maximum || matchBytes > remainingBytes) {
-        return { matches, count: matches.length, truncated: true, gitignore_status: ignoreStatus(statuses), gitignore_path_ignored: ignoredPath }
-      }
-      remainingBytes -= matchBytes
-      matches.push({ path: file.absolutePath, line: index + 1, text: line })
+    signal.throwIfAborted()
+    if ((include.length || exclude.length) && !(await match({ kind: 'path', include, exclude, path: file.relativePath })).hits) continue
+    const path = file.absolutePath
+    if (!pattern) {
+      if (count === maximum) { reasons.add('max_results'); break }
+      remainingBytes -= Buffer.byteLength(path) + 8
+      if (remainingBytes < 0) { reasons.add('output_bytes'); break }
+      matches.push(path)
+      count++
+      continue
     }
+    const options = { pattern, path, mode, before, after, invert: request.invert_match === true, column: request.column === true,
+      limit: maximum - count, byteLimit: remainingBytes }
+    let offset = 0
+    for (;;) {
+      const size = Math.min(maxBytes - offset, 1024 * 1024)
+      const page = await files.read(paths, path, fullAccess, size, { signal, offset })
+      if (page.content.includes('\0')) break
+      const stopped = !page.eof && (page.next_offset === offset || maxBytes - page.next_offset < 4)
+      if (stopped) reasons.add('max_bytes_per_file')
+      const last = page.eof || stopped
+      const result = await match({ kind: 'content', options, first: offset === 0, last, text: page.content })
+      if (last) {
+        for (const row of result.rows) matches.push(row)
+        remainingBytes -= result.bytes
+        count += result.hits
+        if (result.reason) reasons.add(result.reason)
+        break
+      }
+      offset = page.next_offset
+    }
+    if (reasons.has('max_results') || reasons.has('output_bytes')) break
   }
-  return { matches, count: matches.length, truncated, gitignore_status: ignoreStatus(statuses), gitignore_path_ignored: ignoredPath }
+  return { matches, count, truncated: reasons.size > 0, truncation_reasons: [...reasons], ...(pattern ? { output_mode: mode } : {}),
+    gitignore_status: ignoreStatus(statuses), gitignore_path_ignored: ignoredPath }
 }
 
 function ignoreStatus(statuses: ReadonlySet<IgnoreStatus>): string {
@@ -730,6 +737,7 @@ async function credentials(): Promise<grpc.ServerCredentials> {
 function wildcard(pattern: string): RegExp {
   if (Buffer.byteLength(pattern) > 4096) throw new RequestError('The glob pattern is too large.')
   const normalized = pattern.replaceAll('\\', '/')
+  let braces = 0
   let source = normalized.includes('/') ? '^' : '^(?:.*/)?'
   for (let index = 0; index < normalized.length; index += 1) {
     const character = normalized[index]
@@ -741,14 +749,23 @@ function wildcard(pattern: string): RegExp {
       } else source += '.*'
     } else if (character === '*') source += '[^/]*'
     else if (character === '?') source += '[^/]'
+    else if (character === '[' && normalized.indexOf(']', index + 2) !== -1) {
+      const end = normalized.indexOf(']', index + 2)
+      const chars = normalized.slice(index + 1, end).replace(/^!/u, '^')
+      source += '(?!/)[' + chars + ']'
+      index = end
+    } else if (character === '{') { source += '(?:'; braces++ }
+    else if (character === '}' && braces) { source += ')'; braces-- }
+    else if (character === ',' && braces) source += '|'
     else source += (character ?? '').replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
   }
-  return new RegExp(`${source}$`, 'u')
+  try { return new RegExp(source + '$', 'u') }
+  catch { throw new RequestError('Invalid glob pattern.') }
 }
 
-function searchExpression(pattern: string, literal: boolean, insensitive: boolean): RegExp {
+function searchExpression(pattern: string, literal: boolean, insensitive: boolean, multiline: boolean): RegExp {
   if (Buffer.byteLength(pattern) > 4096) throw new RequestError('The grep pattern is too large.')
-  try { return new RegExp(literal ? pattern.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&') : pattern, insensitive ? 'iu' : 'u') }
+  try { return new RegExp(literal ? pattern.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&') : pattern, (insensitive ? 'iu' : 'u') + (multiline ? 'gms' : '')) }
   catch { throw new RequestError('The grep pattern is not a valid regular expression.') }
 }
 

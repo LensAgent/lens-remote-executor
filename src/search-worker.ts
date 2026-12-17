@@ -2,13 +2,29 @@ import { once } from 'node:events'
 import { Worker } from 'node:worker_threads'
 import { RequestError } from './request-error.js'
 
-export interface MatchRequest {
+export interface SearchOptions {
   readonly pattern: RegExp
-  readonly text: string
-  readonly lines: boolean
+  readonly mode: string
+  readonly before: number
+  readonly after: number
+  readonly invert: boolean
+  readonly column: boolean
   readonly limit: number
+  readonly byteLimit: number
+  readonly path: string
 }
-export type Match = (pattern: RegExp, text: string, lines?: boolean, limit?: number) => Promise<number[]>
+
+export type MatchRequest =
+  | { kind: 'path'; include: RegExp[]; exclude: RegExp[]; path: string }
+  | { kind: 'content'; options: SearchOptions; first: boolean; last: boolean; text: string }
+
+export interface SearchResult {
+  hits: number
+  rows: { path: string; line?: number; column?: number; text?: string; context?: boolean; count?: number }[]
+  bytes: number
+  reason?: 'max_results' | 'output_bytes'
+}
+export type Match = (request: MatchRequest) => Promise<SearchResult>
 
 let active = 0
 export async function runSearch<T>(signal: AbortSignal, search: (match: Match) => Promise<T>): Promise<T> {
@@ -20,15 +36,15 @@ export async function runSearch<T>(signal: AbortSignal, search: (match: Match) =
   worker.on('error', (error) => lifetime.abort(error))
   worker.on('exit', () => lifetime.abort(new Error('Search worker exited.')))
   try {
-    return await search(async (pattern, text, lines = false, limit = 1) => {
+    return await search(async request => {
       const timeout = AbortSignal.timeout(2000)
       const stop = AbortSignal.any([signal, lifetime.signal, timeout])
       stop.throwIfAborted()
       const response = once(worker, 'message', { signal: stop })
-      worker.postMessage({ pattern, text, lines, limit } satisfies MatchRequest)
+      worker.postMessage(request)
       try {
-        const [indices] = await response as [number[]]
-        return indices
+        const [result] = await response as [SearchResult]
+        return result
       } catch (error) {
         if (timeout.aborted) throw new RequestError('Search pattern exceeded its matching time limit.')
         throw error

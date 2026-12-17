@@ -275,6 +275,8 @@ message GlobRequest {
   int32 max_results = 5;
   bool full_access = 6;
   bool include_ignored = 7;
+  repeated string patterns = 8;
+  repeated string exclude = 9;
 }
 message GlobResponse {
   repeated string matches = 1;
@@ -282,6 +284,7 @@ message GlobResponse {
   bool truncated = 3;
   string gitignore_status = 4;
   bool gitignore_path_ignored = 5;
+  repeated string truncation_reasons = 6;
 }
 
 message GrepRequest {
@@ -296,11 +299,23 @@ message GrepRequest {
   int32 max_bytes_per_file = 9;
   bool full_access = 10;
   bool include_ignored = 11;
+  repeated string include = 12;
+  repeated string exclude = 13;
+  string output_mode = 14; // content | files | count
+  int32 context = 15;
+  optional int32 before_context = 16;
+  optional int32 after_context = 17;
+  bool multiline = 18;
+  bool invert_match = 19;
+  bool column = 20;
 }
 message GrepMatch {
   string path = 1;
   int32 line = 2;
   string text = 3;
+  int32 column = 4;
+  bool context = 5;
+  int64 count = 6;
 }
 message GrepResponse {
   repeated GrepMatch matches = 1;
@@ -308,6 +323,8 @@ message GrepResponse {
   bool truncated = 3;
   string gitignore_status = 4;
   bool gitignore_path_ignored = 5;
+  repeated string truncation_reasons = 6;
+  string output_mode = 7;
 }
 
 message BrowseEntry {

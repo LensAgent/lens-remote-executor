@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -87,11 +87,29 @@ test('service pairs, grants a workspace search and drains through the Shutdown R
     const listing = await read({ path: '.', max_lines: 1 })
     await writeFile(join(workspace, 'extra.txt'), 'extra')
     await assert.rejects(read({ path: '.', offset: listing.next_offset, directory_digest: listing.directory_digest }), /changed/u)
+    const grep = (options: Record<string, unknown>) => rpc('Grep', { workspace_paths: [workspace], ...options })
+    await writeFile(join(workspace, 'page.ts'), 'a'.repeat(1024 * 1024 - 2) + '\n前文\nxxNeedle\nmatch\nend')
+    const found = await grep({ pattern: 'Needle', column: true, context: 1, include: ['*.ts', '*.txt'], exclude: ['s*.txt'] })
+    const rows = found.matches as { line: number; text: string; column?: number; context?: boolean }[]
+    assert.deepEqual(rows.map(row => row.text), ['前文', 'xxNeedle', 'match'])
+    assert.equal(rows[1]?.column, 3)
+    assert.equal(rows[2]?.context, true)
+    const limited = await grep({ path: 'page.ts', pattern: 'Needle', max_bytes_per_file: 1048576 })
+    assert.deepEqual(limited.truncation_reasons, ['max_bytes_per_file'])
+    const multiline = await grep({ path: 'page.ts', pattern: 'Needle\\nmatch', multiline: true, context: 1, before_context: 0 })
+    assert.deepEqual((multiline.matches as { line: number }[]).map(row => row.line), [3, 4, 5])
+    const totals = await grep({ path: 'page.ts', pattern: 'Needle', invert_match: true, output_mode: 'count' })
+    assert.equal((totals.matches as { count: number }[])[0]?.count, 4)
+    const files = await grep({ pattern: 'e', include: ['*.ts', '*.txt'], exclude: ['*.ts', 'c*.txt'], output_mode: 'files', max_results: 1 })
+    assert.deepEqual(files.truncation_reasons, ['max_results'])
+    const glob = await rpc('Glob', { workspace_paths: [workspace], patterns: ['[ps]*.{ts,txt}', 'c*.txt'], exclude: ['sample.*'] })
+    assert.deepEqual(glob.matches, [await realpath(join(workspace, 'chars.txt')), await realpath(join(workspace, 'page.ts'))])
     const longLine = 'x'.repeat(6 * 1024 * 1024)
     for (const name of ['a.json', 'b.json', 'c.json']) await writeFile(join(workspace, name), longLine)
     const bounded = await rpc('Grep', { pattern: 'xx', literal: true, glob: '*.json', workspace_paths: [workspace], max_bytes_per_file: 8 * 1024 * 1024 })
     assert.equal(bounded.count, 2)
     assert.equal(bounded.truncated, true)
+    assert.deepEqual(bounded.truncation_reasons, ['output_bytes'])
     assert.equal((await rpc('Shutdown')).status, 'stopping')
     assert.equal((await exited)[0], 0)
   } finally {
