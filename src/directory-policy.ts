@@ -26,8 +26,8 @@ export function directoryOperationPermissions(method: string, request: Readonly<
   if (request.full_access === true || request.create_if_missing === true) throw new DirectoryPolicyError('Unrestricted access and directory creation are disabled.')
   switch (method) {
     case 'Health': case 'QueryTaskAudit': case 'ValidateWorkspacePaths': return []
-    case 'ReadFile': case 'ReadPdf': case 'ViewImage': return ['read']
-    case 'BrowseProject': case 'ListAllowedParent': return ['list']
+    case 'ReadFile': case 'ViewImage': return ['read']
+    case 'ListAllowedParent': return ['list']
     case 'Glob': return ['search', 'list']
     case 'Grep': return ['search', 'read']
     case 'EditFile': return request.operation === undefined || request.operation === 'create' ? ['write'] : ['read', 'write']

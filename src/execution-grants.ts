@@ -7,9 +7,9 @@ import { isAbsolute } from 'node:path'
 
 type Value = Readonly<Record<string, unknown>>
 export const RPC_PERMISSIONS: Readonly<Record<string, string>> = {
-  ReadFile: 'file.read', ReadPdf: 'file.read', ViewImage: 'file.read', Glob: 'file.read', Grep: 'file.read', BrowseProject: 'file.read',
+  ReadFile: 'file.read', ViewImage: 'file.read', Glob: 'file.read', Grep: 'file.read',
   EditFile: 'file.write', PatchFile: 'file.write', RevertCall: 'file.write', DescribeCallHistory: 'file.read',
-  RunCommand: 'process.execute', ListShells: 'process.execute', CreateWorktree: 'process.execute', GetWorktreeStatus: 'process.execute', QueryTaskAudit: 'project.read', DeleteCallHistory: 'runtime.manage',
+  RunCommand: 'process.execute', ListShells: 'process.execute', QueryTaskAudit: 'project.read', DeleteCallHistory: 'runtime.manage',
   ListAllowedParent: 'project.write', ValidateWorkspacePaths: 'project.write', OpenInFileManager: 'project.read', ChooseWorkspaceFolder: 'project.write'
 }
 export interface ExecutionGrant {
@@ -49,8 +49,6 @@ export class ExecutionGrants {
     if (!principal.project_ids.includes('*') && (!projectId || !principal.project_ids.includes(projectId))) throw denied('PROJECT_NOT_AUTHORIZED')
     const actions = list(request.allowed_actions)
     if (actions.length === 0 || actions.some(action => !principal.permissions.includes(RPC_PERMISSIONS[action] ?? ''))) throw denied('EXECUTOR_ACTION_DENIED')
-    if (actions.includes('CreateWorktree') && !principal.permissions.includes('file.write')) throw denied('EXECUTOR_ACTION_DENIED')
-    if (actions.includes('GetWorktreeStatus') && !principal.permissions.includes('file.read')) throw denied('EXECUTOR_ACTION_DENIED')
     const fullAccess = request.full_access === true
     if (fullAccess && !principal.permissions.includes('host.full_access')) throw denied('EXECUTOR_FULL_ACCESS_DENIED')
     const ttl = duration(request.ttl_ms)
@@ -121,8 +119,6 @@ export class ExecutionGrants {
     this.#checkScope(grant.owner, grant.scopeId, grant.scopeEpoch)
     if (this.#grants.get(grant.id) !== grant || performance.now() >= grant.deadline) throw denied('GRANT_EXPIRED')
     if (method && (!grant.actions.includes(method) || !principal.permissions.includes(RPC_PERMISSIONS[method] ?? ''))) throw denied('EXECUTOR_ACTION_DENIED')
-    if (method === 'CreateWorktree' && !principal.permissions.includes('file.write')) throw denied('EXECUTOR_ACTION_DENIED')
-    if (method === 'GetWorktreeStatus' && !principal.permissions.includes('file.read')) throw denied('EXECUTOR_ACTION_DENIED')
     if (!principal.project_ids.includes('*') && (!grant.projectId || !principal.project_ids.includes(grant.projectId))) throw denied('PROJECT_NOT_AUTHORIZED')
     if (grant.fullAccess && !principal.permissions.includes('host.full_access')) throw denied('EXECUTOR_FULL_ACCESS_DENIED')
   }

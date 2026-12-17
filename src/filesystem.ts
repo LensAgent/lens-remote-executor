@@ -55,28 +55,6 @@ export async function resolveProtectedResources(resources: readonly ProtectedRes
 export class WorkspaceFiles {
   readonly #parent: Promise<string>
 
-  async pdfBytes(paths: readonly string[], path: string, fullAccess: boolean, signal: AbortSignal): Promise<Uint8Array> {
-    signal.throwIfAborted()
-    const target = await this.existing(paths, path, fullAccess)
-    const handle = await open(target, 'r')
-    try {
-      const info = await handle.stat()
-      const maximum = 32 * 1024 * 1024
-      if (!info.isFile() || info.size > maximum) throw new RequestError('PDF must be a regular file no larger than 32 MiB.')
-      const bytes = Buffer.alloc(info.size + 1)
-      let length = 0
-      while (length < bytes.length) {
-        signal.throwIfAborted()
-        this.checkAuthorization()
-        const read = await handle.read(bytes, length, bytes.length - length, null)
-        if (!read.bytesRead) break
-        length += read.bytesRead
-      }
-      if (length !== info.size || !bytes.subarray(0, Math.min(length, 1024)).includes(Buffer.from('%PDF-'))) throw new RequestError('File changed during reading or is not a PDF.')
-      return bytes.subarray(0, length)
-    } finally { await handle.close() }
-  }
-
   constructor(readonly allowedParent: string, readonly allowedDirectories?: readonly DirectoryGrant[], readonly requiredPermissions: readonly DirectoryPermission[] = [], readonly consentedRoots: readonly string[] = [], readonly checkAuthorization: () => void = () => undefined, readonly protectedResources: readonly ProtectedResource[] = []) {
     this.#parent = realpath(allowedParent)
   }
@@ -264,10 +242,10 @@ export class WorkspaceFiles {
     return roots.find((candidate) => containsDirectory(candidate, target)) ?? ''
   }
 
-  async browse(paths: readonly string[], path: string, fullAccess: boolean): Promise<{ readonly path: string; readonly entries: readonly FileEntry[] }> {
+  async directory(paths: readonly string[], path: string, fullAccess: boolean): Promise<string> {
     const target = await this.existing(paths, path || '.', fullAccess)
     if (!(await stat(target)).isDirectory()) throw new RequestError('Browse path is not a directory.')
-    return { path: target, entries: await entries(target) }
+    return target
   }
 
   async browseParent(path: string): Promise<{ readonly parent: string; readonly path: string; readonly entries: readonly FileEntry[] }> {

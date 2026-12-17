@@ -14,7 +14,6 @@ service Executor {
   rpc Identity(IdentityRequest) returns (IdentityResponse);
   rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
   rpc ReadFile(ReadFileRequest) returns (ReadFileResponse);
-  rpc ReadPdf(ReadPdfRequest) returns (ReadPdfResponse);
   rpc ViewImage(ReadFileRequest) returns (ViewImageResponse);
   rpc EditFile(EditFileRequest) returns (FileChangeResponse);
   rpc PatchFile(PatchFileRequest) returns (FileChangeResponse);
@@ -23,11 +22,8 @@ service Executor {
   rpc DeleteCallHistory(DeleteCallHistoryRequest) returns (DeleteCallHistoryResponse);
   rpc Glob(GlobRequest) returns (GlobResponse);
   rpc Grep(GrepRequest) returns (GrepResponse);
-  rpc BrowseProject(BrowseProjectRequest) returns (BrowseProjectResponse);
   rpc RunCommand(RunCommandRequest) returns (RunCommandResponse);
   rpc ListShells(ListShellsRequest) returns (ListShellsResponse);
-  rpc CreateWorktree(CreateWorktreeRequest) returns (CreateWorktreeResponse);
-  rpc GetWorktreeStatus(GetWorktreeStatusRequest) returns (GetWorktreeStatusResponse);
   rpc ListAllowedParent(ListAllowedParentRequest) returns (ListAllowedParentResponse);
   rpc ValidateWorkspacePaths(ValidateWorkspacePathsRequest) returns (ValidateWorkspacePathsResponse);
   rpc OpenInFileManager(OpenInFileManagerRequest) returns (OpenInFileManagerResponse);
@@ -137,40 +133,6 @@ message ReadFileResponse {
   int64 total_entries = 8; // Directory entry count, zero for a file.
   EvidenceReceipt evidence = 9;
   string directory_digest = 10; // SHA-256 of the complete NUL-delimited directory listing.
-}
-message ReadPdfRequest {
-  repeated string workspace_paths = 1;
-  string path = 2;
-  bool full_access = 3;
-  int32 start_page = 4; // 1-based, default 1.
-  int32 end_page = 5; // Inclusive; default start + 9, maximum 20 pages per request.
-  int32 max_chars = 6; // Default 60000, maximum 200000 UTF-16 code units.
-  bool extract_tables = 7; // Opt-in heuristic alignment, no OCR or merged-cell recovery.
-}
-message PdfPage {
-  int32 page = 1;
-  string text = 2;
-  repeated string warnings = 3;
-  repeated PdfTable tables = 4;
-}
-message PdfTableRow {
-  repeated string cells = 1;
-}
-message PdfTable {
-  repeated PdfTableRow rows = 1;
-  double x = 2; // Unrotated PDF user space, bottom-left origin; not screen pixels.
-  double y = 3;
-  double width = 4;
-  double height = 5;
-  repeated string warnings = 6;
-}
-message ReadPdfResponse {
-  string file_hash = 1;
-  int32 page_count = 2;
-  repeated PdfPage pages = 3;
-  bool truncated = 4;
-  int32 next_page = 5; // May equal the last returned page if its text was truncated.
-  EvidenceReceipt evidence = 6; // Evidence covers returned page text, not original PDF bytes.
 }
 
 // Metadata only; filtered server-side to the requesting declared pairing identity.
@@ -372,18 +334,9 @@ message GrepResponse {
   bool gitignore_path_ignored = 5;
 }
 
-message BrowseProjectRequest {
-  repeated string workspace_paths = 1;
-  string path = 2;
-  bool full_access = 3;
-}
 message BrowseEntry {
   string name = 1;
   bool is_directory = 2;
-}
-message BrowseProjectResponse {
-  string relative_path = 1;
-  repeated BrowseEntry entries = 2;
 }
 
 message RunCommandRequest {
@@ -411,18 +364,6 @@ message ListShellsResponse {
   repeated ShellPreset shells = 1;
   bool truncated = 2;
 }
-message CreateWorktreeRequest {
-  repeated string workspace_paths = 1;
-  string target_name = 2;
-  string branch = 3;
-}
-message CreateWorktreeResponse {
-  string path = 1;
-  string branch = 2;
-  string commit = 3;
-}
-message GetWorktreeStatusRequest { string project_id = 1; string workspace_id = 2; repeated string workspace_paths = 3; string path = 4; }
-message GetWorktreeStatusResponse { string path = 1; string branch = 2; string commit = 3; bool detached = 4; bool locked = 5; bool has_changes = 6; }
 message RunCommandResponse {
   int32 exit_code = 1;
   string signal = 2;
