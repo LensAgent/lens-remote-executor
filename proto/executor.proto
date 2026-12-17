@@ -16,7 +16,7 @@ service Executor {
   rpc ReadFile(ReadFileRequest) returns (ReadFileResponse);
   rpc ViewImage(ReadFileRequest) returns (ViewImageResponse);
   rpc EditFile(EditFileRequest) returns (FileChangeResponse);
-  rpc PatchFile(PatchFileRequest) returns (FileChangeResponse);
+  rpc PatchFile(PatchFileRequest) returns (PatchFileResponse);
   rpc DescribeCallHistory(DescribeCallHistoryRequest) returns (DescribeCallHistoryResponse);
   rpc DeleteCallHistory(DeleteCallHistoryRequest) returns (DeleteCallHistoryResponse);
   rpc Glob(GlobRequest) returns (GlobResponse);
@@ -208,11 +208,23 @@ message EditFileRequest {
 }
 message PatchFileRequest {
   repeated string workspace_paths = 1;
-  string path = 2;
-  string patch = 3; // Update hunks only; every hunk refers to the original file.
+  reserved 2;
+  string patch = 3;
   bool full_access = 4;
   string workspace_id = 5;
   string call_id = 6;
+}
+message PatchFileResponse {
+  bool changed = 1;
+  repeated PatchedFile files = 2;
+}
+message PatchedFile {
+  string path = 1;
+  string operation = 2;
+  string move_to = 3;
+  bool changed = 4;
+  int32 units_applied = 5;
+  int64 bytes_written = 6;
 }
 message FileChangeResponse {
   string path = 1;
@@ -352,6 +364,7 @@ message RunCommandRequest {
   string cursor = 16;
   string launch_call_id = 17;
   bool acknowledge = 18;
+  bool transcript = 19;
 }
 message ListShellsRequest {
   repeated string workspace_paths = 1;

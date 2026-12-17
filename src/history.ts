@@ -40,7 +40,8 @@ export interface FileChange {
   readonly afterOid: string | null
 }
 
-export type ReplyValue = Readonly<Record<string, string | number | boolean>>
+type Scalar = string | number | boolean
+export type ReplyValue = Readonly<Record<string, Scalar | readonly Readonly<Record<string, Scalar>>[]>>
 
 export interface ChangeRecord {
   readonly version: 3
@@ -186,6 +187,16 @@ export class FileHistory {
   // per-Workspace lock; the order is always path-then-Workspace, so the two cannot deadlock.
   serialize<T>(path: string, action: () => Promise<T>): Promise<T> {
     return this.#serializeKey(pathKey(path), action)
+  }
+
+  serializeBatch<T>(paths: string[], action: () => Promise<T>): Promise<T> {
+    const keys = paths.map(pathKey).sort()
+    if (new Set(keys).size !== keys.length) throw new RequestError('Patch targets must be distinct.', 'conflict')
+    const lock = (i: number): Promise<T> => {
+      const key = keys[i]
+      return key === undefined ? action() : this.#serializeKey(key, () => lock(i + 1))
+    }
+    return lock(0)
   }
 
   #serializeKey<T>(key: string, action: () => Promise<T>): Promise<T> {
@@ -671,7 +682,13 @@ function isFileChange(value: unknown): boolean {
 
 function isReply(value: unknown): value is ReplyValue {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
-    && Object.values(value).every((entry) => typeof entry === 'string' || typeof entry === 'number' || typeof entry === 'boolean')
+    && Object.entries(value).every(([key, entry]: [string, unknown]) => key === 'files'
+      ? Array.isArray(entry) && entry.every((file: unknown) => typeof file === 'object' && file !== null && !Array.isArray(file) && Object.values(file).every(isScalar))
+      : isScalar(entry))
+}
+
+function isScalar(value: unknown): boolean {
+  return typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean'
 }
 
 async function read(path: string): Promise<Buffer | null> {

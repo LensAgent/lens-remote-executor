@@ -4,7 +4,7 @@ import { chmod, link, lstat, mkdir, open, readdir, realpath, rename, stat, unlin
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import ignore from 'ignore'
 import { containsDirectory, DirectoryPolicyError, requireDirectoryPermissions, type DirectoryGrant, type DirectoryPermission } from './directory-policy.js'
-import { checkTextSize, contextualPatch, fileError, literalEdits, type FileEdit } from './file-edits.js'
+import { checkTextSize, fileError, literalEdits, type FileEdit } from './file-edits.js'
 
 export interface FileEntry {
   readonly name: string
@@ -208,14 +208,6 @@ export class WorkspaceFiles {
     }
     const after = Buffer.from(updated ?? '', 'utf8')
     return { path: target, root: await this.root(paths, target, fullAccess), before, after, unitsApplied: operation === 'edit' ? edits.length : 1 }
-  }
-
-  async planPatch(paths: readonly string[], path: string, patch: string, fullAccess: boolean): Promise<PlannedChange> {
-    checkTextSize(path, Buffer.byteLength(patch))
-    const target = await this.canonical(paths, path, fullAccess)
-    const { bytes: before, text } = await readEditableFile(target, path)
-    const updated = contextualPatch(path, text, patch)
-    return { path: target, root: await this.root(paths, target, fullAccess), before, after: Buffer.from(updated.content), unitsApplied: updated.hunks }
   }
 
   // The canonical absolute path a change will land on: resolved through symlinks when the target
@@ -456,7 +448,7 @@ function missing(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT'
 }
 
-async function readEditableFile(target: string, path: string): Promise<{ bytes: Buffer; text: string }> {
+export async function readEditableFile(target: string, path: string): Promise<{ bytes: Buffer; text: string }> {
   let handle
   try { handle = await open(target, 'r') }
   catch (error) { if (missing(error)) fileError('FILE_NOT_FOUND', path, 'Target file does not exist.'); throw error }

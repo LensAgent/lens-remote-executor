@@ -18,6 +18,7 @@ import { WorkspaceFiles, ResourceBoundaryError, writeAtomic, resolveProtectedRes
 import { EvidenceStore } from './evidence.js'
 import { IdleMaintenance } from './idle-maintenance.js'
 import { BusinessPolicyError, enforceBusinessPolicy, pathsOverlap } from './business-policy.js'
+import { executePatch } from './patch-transaction.js'
 import { fileError, type FileEdit } from './file-edits.js'
 // A detached Executor outlives the program that started it and must not depend on that program's
 // stdio pipes. Once the read end of an inherited stdout pipe closes, the next write raises EPIPE
@@ -234,9 +235,11 @@ server.addService(loaded.lens.executor.v1.Executor.service, {
       files.planEdit(strings(request.workspace_paths), string(request.path), string(request.operation), content, edits, request.full_access === true))
   }),
   patchFile: unary(async (request, signal) => {
-    const digest = requestDigest(['patchFile', strings(request.workspace_paths), string(request.path), string(request.patch), request.full_access === true])
-    return mutateFile(request, digest, signal, () =>
-      files.planPatch(strings(request.workspace_paths), string(request.path), string(request.patch), request.full_access === true))
+    const roots = strings(request.workspace_paths), fullAccess = request.full_access === true
+    const patch = string(request.patch)
+    const digest = requestDigest(['patchFile', roots, patch, fullAccess])
+    return executePatch(files, history, roots, fullAccess, string(request.workspace_id), string(request.call_id), digest, patch,
+      () => { signal.throwIfAborted(); assertAuthorization() })
   }),
   describeCallHistory: unary(async (request) => {
     const roots = strings(request.workspace_paths)
@@ -335,6 +338,7 @@ function stopGracefully(): void {
     directoryPolicy?.close()
     grants.close()
     await Promise.allSettled(activeProcesses)
+    commandSessions.clear()
     return maintenance.close()
   }).then(() => audit.close()).then(() => process.exit(0), () => process.exit(1))
 }
@@ -467,7 +471,7 @@ function unary(handler: (request: ObjectValue, signal: AbortSignal, clientId: st
           controller.signal.throwIfAborted()
           assertAuthorization()
           // Check before history idempotency replay too: revocation must not expose old write receipts.
-          if (['EditFile', 'PatchFile'].includes(method)) await files.canonical(strings(request.workspace_paths), string(request.path), request.full_access === true)
+          if (method === 'EditFile') await files.canonical(strings(request.workspace_paths), string(request.path), request.full_access === true)
           return handler(request, controller.signal, principal.client_id, call)
         })
         let response = await (grant === undefined ? execute() : authorizationContext.run({ grant, method }, execute))
@@ -690,7 +694,7 @@ async function command(request: ObjectValue, signal: AbortSignal, _client: strin
     if (result.startError !== null) throw new RequestError('Could not start the executable. Check its name and execute permission.', 'failed_precondition')
     session.finish(result)
     keep = !controller.signal.aborted
-    return await session.control({})
+    return await session.control({ transcript: true })
   } finally {
     if (execution) activeProcesses.delete(execution)
     commandControllers.delete(controller)
