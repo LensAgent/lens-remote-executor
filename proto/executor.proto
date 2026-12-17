@@ -17,7 +17,6 @@ service Executor {
   rpc ViewImage(ReadFileRequest) returns (ViewImageResponse);
   rpc EditFile(EditFileRequest) returns (FileChangeResponse);
   rpc PatchFile(PatchFileRequest) returns (FileChangeResponse);
-  rpc RevertCall(RevertCallRequest) returns (RevertCallResponse);
   rpc DescribeCallHistory(DescribeCallHistoryRequest) returns (DescribeCallHistoryResponse);
   rpc DeleteCallHistory(DeleteCallHistoryRequest) returns (DeleteCallHistoryResponse);
   rpc Glob(GlobRequest) returns (GlobResponse);
@@ -69,7 +68,7 @@ message HealthResponse {
   string status = 1;
   string allowed_parent_dir = 2;
   // Where the file history lives and a stable id for that store. A new state_id from the same
-  // Executor means the store was replaced and every earlier Call is now unrevertable.
+  // Executor means the store was replaced and earlier history is unavailable.
   string state_dir = 3;
   string state_id = 4;
   string state_created_at = 5;
@@ -221,76 +220,32 @@ message FileChangeResponse {
   int64 bytes_written = 4;
 }
 
-// Restores the files recorded for one or more previous EditFile/PatchFile Calls. The Executor
-// orders them by its own per-Workspace sequence and verifies, for every path, that the content on
-// disk is still what the Call left behind. Any mismatch is reported in `conflicts` and nothing is
-// written unless `force` is set.
-message RevertCallRequest {
-  repeated string workspace_paths = 1;
-  string workspace_id = 2;
-  repeated string call_ids = 3;
-  bool force = 4;
-  bool full_access = 5;
-  // The reverting Call itself, recorded as a new change so a revert can be reverted.
-  string call_id = 6;
-}
-message RevertCallResponse {
-  repeated RevertedCall calls = 1;
-  repeated RevertConflict conflicts = 2;
-}
-message RevertedCall {
-  string call_id = 1;
-  repeated RevertedFile files = 2;
-}
-message RevertedFile {
-  string path = 1;
-  // restored | deleted
-  string action = 2;
-}
-message RevertConflict {
-  string call_id = 1;
-  string path = 2;
-  // content_changed: the file no longer holds what the Call wrote.
-  // unresolved: the record's outcome could not be determined.
-  // missing_record: this Workspace has history, but not for that Call id.
-  // no_history: this Workspace has no history store at all.
-  // outside_workspace: the recorded path is no longer inside the Workspace roots. `force` never
-  //   waives this one -- it is a containment boundary, not a content disagreement.
-  // path_changed: the recorded path resolves to a different file; `force` never waives it.
-  string reason = 3;
-}
-
-// Answers what RevertCall would do right now, without doing it. Runs the identical simulation, so a
-// clean preview and a failing revert cannot disagree about the same input. Read-only: the answer is
-// a snapshot another writer can invalidate, so RevertCall re-simulates rather than trusting it.
+// Lists recorded changes. A file preview requires one Call ID and one recorded path.
 message DescribeCallHistoryRequest {
   repeated string workspace_paths = 1;
   string workspace_id = 2;
   repeated string call_ids = 3;
   bool full_access = 4;
-  // Optional path from this request's simulated files; arbitrary history objects are not readable.
+  // Optional path from the recorded files of the selected Call; arbitrary history objects are not readable.
   string preview_path = 5;
 }
 message DescribeCallHistoryResponse {
-  bool revertable = 1;
+  reserved 1, 3, 4;
   repeated DescribedCall calls = 2;
-  repeated RevertConflict conflicts = 3;
-  // The net effect on each path if the revert ran now.
-  repeated RevertedFile files = 4;
   // Absent when no file preview was requested or the Executor does not support it.
   FileHistoryPreview preview = 5;
 }
 message FileHistoryPreview {
   string path = 1;
   // Git blob object ids; empty when the corresponding file does not exist.
-  string current_hash = 2;
-  string target_hash = 3;
-  string current_text = 4;
-  string target_text = 5;
+  string before_hash = 2;
+  string after_hash = 3;
+  string before_text = 4;
+  string after_text = 5;
   bool binary = 6;
   bool truncated = 7;
-  bool current_exists = 8;
-  bool target_exists = 9;
+  bool before_exists = 8;
+  bool after_exists = 9;
 }
 message DescribedCall {
   string call_id = 1;
@@ -301,7 +256,7 @@ message DescribedCall {
   repeated string paths = 5;
 }
 
-// Drops the recorded history for these Calls, making them permanently unrevertable, and frees the
+// Drops the recorded history for these Calls, and frees the
 // objects. Driven by Core's controlled cleanup: the Executor never expires history on its own.
 message DeleteCallHistoryRequest {
   string workspace_id = 1;

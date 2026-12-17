@@ -106,7 +106,7 @@ const files = new Proxy(defaultFiles, {
 })
 // The Executor owns the file history, so it owns persistent state. Requires `git` on PATH: a
 // edit_file/patch_file whose change cannot be recorded fails instead of silently producing an
-// unrevertable change.
+// unrecorded change.
 const stateDir = resolve(process.env.EXECUTOR_STATE_DIR ?? 'executor-state')
 const maintenance = new IdleMaintenance()
 const history = new FileHistory(stateDir, maintenance)
@@ -115,7 +115,7 @@ await history.initialize()
 const historyIdentity = await history.identity()
 if (process.env.EXECUTOR_STATE_DIR === undefined) {
   // The default is relative to cwd, so starting the Executor from a different directory silently
-  // produces an empty history and makes every earlier Call unrevertable. Say so rather than let it
+  // produces an empty history and hides all earlier Calls. Say so rather than let it
   // look like the history was lost.
   process.stdout.write(`lens-executor file history at ${stateDir} (set EXECUTOR_STATE_DIR to pin it; the default follows the working directory)\n`)
 }
@@ -181,7 +181,7 @@ server.addService(loaded.lens.executor.v1.Executor.service, {
     status: 'ok',
     allowed_parent_dir: allowedParent,
     // Reported so an operator or Core can tell that the file history store was replaced: a new
-    // state_id with the same address means every earlier Call became unrevertable.
+    // state_id with the same address means earlier history is unavailable.
     state_dir: historyIdentity.directory,
     state_id: historyIdentity.id,
     state_created_at: historyIdentity.createdAt
@@ -241,36 +241,17 @@ server.addService(loaded.lens.executor.v1.Executor.service, {
     const previewPath = optionalString(request.preview_path)
     const outcome = await history.describe(string(request.workspace_id), strings(request.call_ids), (path) => files.canonical(roots, path, fullAccess), previewPath)
     return {
-      revertable: outcome.revertable,
       calls: outcome.calls.map((entry) => ({ call_id: entry.callId, found: entry.found, status: entry.status, sequence: entry.sequence, paths: entry.paths })),
-      conflicts: outcome.conflicts.map((entry) => ({ call_id: entry.callId, path: entry.path, reason: entry.reason })),
-      files: outcome.files.map((entry) => ({ path: entry.path, action: entry.action })),
       ...(outcome.preview === undefined ? {} : { preview: {
-        path: outcome.preview.path, current_hash: outcome.preview.currentHash, target_hash: outcome.preview.targetHash,
-        current_text: outcome.preview.currentText, target_text: outcome.preview.targetText, binary: outcome.preview.binary,
-        truncated: outcome.preview.truncated, current_exists: outcome.preview.currentExists, target_exists: outcome.preview.targetExists
+        path: outcome.preview.path, before_hash: outcome.preview.beforeHash, after_hash: outcome.preview.afterHash,
+        before_text: outcome.preview.beforeText, after_text: outcome.preview.afterText, binary: outcome.preview.binary,
+        truncated: outcome.preview.truncated, before_exists: outcome.preview.beforeExists, after_exists: outcome.preview.afterExists
       } })
     }
   }),
   deleteCallHistory: unary(async (request, signal) => {
     const result = await history.delete(string(request.workspace_id), strings(request.call_ids), () => { signal.throwIfAborted(); assertAuthorization() })
     return { deleted: result.deleted, missing: result.missing }
-  }),
-  revertCall: unary(async (request, signal) => {
-    const roots = strings(request.workspace_paths)
-    const fullAccess = request.full_access === true
-    const outcome = await history.revert(
-      string(request.workspace_id),
-      strings(request.call_ids),
-      string(request.call_id),
-      request.force === true,
-      (path) => files.canonical(roots, path, fullAccess),
-      () => { signal.throwIfAborted(); assertAuthorization() }
-    )
-    return {
-      calls: outcome.calls.map((entry) => ({ call_id: entry.callId, files: entry.files.map((file) => ({ path: file.path, action: file.action })) })),
-      conflicts: outcome.conflicts.map((entry) => ({ call_id: entry.callId, path: entry.path, reason: entry.reason }))
-    }
   }),
   glob: unary(async (request, signal) => runSearch(signal, match => glob(request, signal, match))),
   grep: unary(async (request, signal) => runSearch(signal, match => grep(request, signal, match))),

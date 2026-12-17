@@ -28,7 +28,7 @@ async function setup(t: TestContext, maintenance?: IdleMaintenance) {
   return { history, root, path, gitDir, git, prepare, validate }
 }
 
-test('history preview and revert validate prepared paths before reading current bytes', async t => {
+test('history queries validate prepared paths before reading current bytes', async t => {
   const { history, path, prepare } = await setup(t)
   await prepare('pending', Buffer.from('before'), Buffer.from('after'))
   await writeFile(path, 'after')
@@ -41,10 +41,7 @@ test('history preview and revert validate prepared paths before reading current 
   syncBuiltinESMExports()
   try {
     const rejectPath = () => Promise.reject(new Error('outside workspace'))
-    const preview = await history.describe('workspace', ['pending'], rejectPath)
-    assert.ok(preview.conflicts.some(conflict => conflict.reason === 'outside_workspace'))
-    const revert = await history.revert('workspace', ['pending'], 'revert', true, rejectPath)
-    assert.ok(revert.conflicts.some(conflict => conflict.reason === 'outside_workspace'))
+    await assert.rejects(history.describe('workspace', ['pending'], rejectPath), /outside workspace/u)
     await assert.rejects(history.replay('workspace', 'pending', 'pending', rejectPath), /outside workspace/u)
     assert.equal(unauthorizedReads, 0)
   } finally {
@@ -68,26 +65,18 @@ test('history rejects a recorded file replaced by an outside symlink', async t =
   }
   const files = new WorkspaceFiles(dirname(root))
   const validate = (target: string) => files.canonical([root], target, false)
-  const preview = await history.describe('workspace', ['committed'], validate)
-  assert.equal(preview.revertable, false)
-  assert.ok(preview.conflicts.some(conflict => conflict.reason === 'outside_workspace'))
-  const reverted = await history.revert('workspace', ['committed'], 'revert', true, validate)
-  assert.ok(reverted.conflicts.some(conflict => conflict.reason === 'outside_workspace'))
+  await assert.rejects(history.describe('workspace', ['committed'], validate), /escapes the Workspace/u)
   assert.equal(await readFile(outside, 'utf8'), 'after')
   await unlink(path)
   const inside = join(root, 'other.txt')
   await writeFile(inside, 'after')
   await symlink(inside, path, 'file')
-  const insidePreview = await history.describe('workspace', ['committed'], validate)
-  assert.equal(insidePreview.revertable, false)
-  assert.ok(insidePreview.conflicts.some(conflict => conflict.reason === 'path_changed'))
-  const insideRevert = await history.revert('workspace', ['committed'], 'inside-revert', true, validate)
-  assert.ok(insideRevert.conflicts.some(conflict => conflict.reason === 'path_changed'))
+  await assert.rejects(history.describe('workspace', ['committed'], validate), /different path/u)
   await assert.rejects(history.replay('workspace', 'pending-link', 'pending-link', validate), /different path/u)
   assert.equal(await readFile(inside, 'utf8'), 'after')
 })
 
-test('history previews only simulated paths and distinguishes absent and empty files', async t => {
+test('history previews only recorded paths and distinguishes absent and empty files', async t => {
   const { history, path, git, prepare, validate } = await setup(t)
   await writeFile(path, 'current')
   const record = await prepare('edit', Buffer.alloc(0), Buffer.from('current'))
@@ -95,26 +84,26 @@ test('history previews only simulated paths and distinguishes absent and empty f
   const listing = await history.describe('workspace', ['edit'], validate)
   assert.equal(listing.preview, undefined)
   const preview = (await history.describe('workspace', ['edit'], validate, path)).preview
-  assert.equal(preview?.currentText, 'current')
-  assert.equal(preview.targetText, '')
-  assert.equal(preview.currentExists, true)
-  assert.equal(preview.targetExists, true)
-  assert.equal(preview.currentHash, git(['hash-object', '--stdin'], Buffer.from('current')).toString().trim())
-  assert.equal(preview.targetHash, git(['hash-object', '--stdin'], Buffer.alloc(0)).toString().trim())
+  assert.equal(preview?.afterText, 'current')
+  assert.equal(preview.beforeText, '')
+  assert.equal(preview.afterExists, true)
+  assert.equal(preview.beforeExists, true)
+  assert.equal(preview.afterHash, git(['hash-object', '--stdin'], Buffer.from('current')).toString().trim())
+  assert.equal(preview.beforeHash, git(['hash-object', '--stdin'], Buffer.alloc(0)).toString().trim())
   assert.equal(await readFile(path, 'utf8'), 'current')
-  await assert.rejects(history.describe('workspace', ['edit'], validate, `${path}.other`), /not part of this revert/u)
-  await assert.rejects(history.describe('missing-workspace', ['edit'], validate, path), /not part of this revert/u)
-  await assert.rejects(history.describe('workspace', ['edit'], () => Promise.reject(new Error('denied')), path), /not part of this revert/u)
+  await assert.rejects(history.describe('workspace', ['edit'], validate, `${path}.other`), /not recorded/u)
+  await assert.rejects(history.describe('missing-workspace', ['edit'], validate, path), /not recorded/u)
+  await assert.rejects(history.describe('workspace', ['edit'], () => Promise.reject(new Error('denied')), path), /denied/u)
   const created = await prepare('create', null, Buffer.from('current'))
   await history.markCommitted(created)
   const removal = (await history.describe('workspace', ['create'], validate, path)).preview
-  assert.equal(removal?.targetExists, false)
-  assert.equal(removal.targetHash, '')
-  assert.equal(removal.targetText, '')
+  assert.equal(removal?.beforeExists, false)
+  assert.equal(removal.beforeHash, '')
+  assert.equal(removal.beforeText, '')
   await unlink(path)
   const missing = (await history.describe('workspace', ['edit'], validate, path)).preview
-  assert.equal(missing?.currentExists, false)
-  assert.equal(missing.currentHash, '')
+  assert.equal(missing?.afterExists, true)
+  assert.equal(missing.afterText, 'current')
 })
 
 test('history previews bound UTF-8 text and withhold binary bodies', async t => {
@@ -127,16 +116,16 @@ test('history previews bound UTF-8 text and withhold binary bodies', async t => 
   const preview = (await history.describe('workspace', ['large'], validate, path)).preview
   assert.equal(preview?.binary, false)
   assert.equal(preview.truncated, true)
-  assert.ok(Buffer.byteLength(preview.currentText) + Buffer.byteLength(preview.targetText) <= 256 * 1024)
-  assert.equal(preview.targetText, 'a'.repeat(131071))
-  assert.equal(preview.currentText.includes('\ufffd'), false)
+  assert.ok(Buffer.byteLength(preview.afterText) + Buffer.byteLength(preview.beforeText) <= 256 * 1024)
+  assert.equal(preview.beforeText, 'a'.repeat(131071))
+  assert.equal(preview.afterText.includes('\ufffd'), false)
   const binary = await prepare('binary', Buffer.from([0xff, 0]), after)
   await history.markCommitted(binary)
   const binaryPreview = (await history.describe('workspace', ['binary'], validate, path)).preview
   assert.equal(binaryPreview?.binary, true)
-  assert.equal(binaryPreview.currentText, '')
-  assert.equal(binaryPreview.targetText, '')
-  assert.ok(binaryPreview.currentHash && binaryPreview.targetHash)
+  assert.equal(binaryPreview.afterText, '')
+  assert.equal(binaryPreview.beforeText, '')
+  assert.ok(binaryPreview.afterHash && binaryPreview.beforeHash)
 })
 
 test('history stores native Git blobs and resolves prepared writes using original bytes, including deletion', async t => {
@@ -166,7 +155,7 @@ test('history stores native Git blobs and resolves prepared writes using origina
   assert.equal((await history.resolvePending(deletion, target => Promise.resolve(target))).status, 'COMMITTED')
 })
 
-test('revert shares describe simulation, preserves exact bytes and can itself be reverted', async t => {
+test('history reads each Call independently of later edits to the same path', async t => {
   const { history, path, prepare, validate } = await setup(t)
   const original = Buffer.from([255, 0, 10, 128])
   const middle = Buffer.from('middle')
@@ -178,42 +167,32 @@ test('revert shares describe simulation, preserves exact bytes and can itself be
   const second = await prepare('second', middle, final)
   await writeFile(path, final)
   await history.markCommitted(second)
-  assert.equal((await history.describe('workspace', ['first'], validate)).conflicts[0]?.reason, 'content_changed')
-  assert.equal((await history.describe('workspace', ['first', 'second'], validate)).revertable, true)
-  const restored = await history.revert('workspace', ['first', 'second'], 'revert', false, validate)
-  assert.equal(restored.conflicts.length, 0)
-  assert.deepEqual(await readFile(path), original)
-  await history.revert('workspace', ['revert'], 'redo', false, validate)
+  await assert.rejects(history.describe('workspace', ['first', 'second'], validate, path), /single Call/u)
+  const { preview } = await history.describe('workspace', ['second'], validate, path)
+  assert.equal(preview?.beforeText, 'middle')
+  assert.equal(preview.afterText, 'final')
   assert.deepEqual(await readFile(path), final)
   assert.deepEqual(await history.delete('workspace', ['first', 'second', 'missing']), { deleted: 2, missing: 1 })
   assert.equal(await history.read('workspace', 'first'), null)
-  assert.equal((await history.read('workspace', 'redo'))?.status, 'COMMITTED')
 })
 
-test('unknown writes and force cannot bypass workspace validation', async t => {
+test('unknown writes retain their status and preserve external edits', async t => {
   const { history, path, prepare, validate } = await setup(t)
   const before = Buffer.from('before')
   await writeFile(path, before)
   const record = await prepare('unknown', before, Buffer.from('after'))
   await writeFile(path, Buffer.from('external edit'))
   assert.equal((await history.resolvePending(record, target => Promise.resolve(target))).status, 'UNKNOWN')
-  assert.equal((await history.describe('workspace', ['unknown'], validate)).conflicts[0]?.reason, 'unresolved')
-  const denied = await history.revert('workspace', ['unknown'], 'denied', true, () => Promise.reject(new Error('outside')))
-  assert.equal(denied.conflicts[0]?.reason, 'outside_workspace')
+  assert.equal((await history.describe('workspace', ['unknown'], validate)).calls[0]?.status, 'UNKNOWN')
   assert.equal(await readFile(path, 'utf8'), 'external edit')
-  await history.revert('workspace', ['unknown'], 'forced', true, validate)
-  assert.deepEqual(await readFile(path), before)
 })
 
-test('empty content stays distinct from an absent file through pending recovery and revert', async t => {
+test('empty content stays distinct from an absent file through pending recovery', async t => {
   const { history, path, prepare, validate } = await setup(t)
   await prepare('create-empty', null, Buffer.alloc(0))
   assert.equal((await history.describe('workspace', ['create-empty'], validate)).calls[0]?.status, 'ABORTED')
   await writeFile(path, Buffer.alloc(0))
   assert.deepEqual(await history.replay('workspace', 'create-empty', 'create-empty', target => Promise.resolve(target)), { ok: true })
-  await history.revert('workspace', ['create-empty'], 'remove-empty', false, validate)
-  await assert.rejects(readFile(path), { code: 'ENOENT' })
-  await history.revert('workspace', ['remove-empty'], 'restore-empty', false, validate)
   assert.deepEqual(await readFile(path), Buffer.alloc(0))
 })
 
@@ -254,7 +233,6 @@ test('native history rejects zstd version 2 before reading or mutating its recor
   await assert.rejects(reopened.readBlob('workspace', compressedOid), rejectFormat)
   await assert.rejects(reopened.replay('workspace', 'stored', 'stored', target => Promise.resolve(target)), rejectFormat)
   await assert.rejects(reopened.describe('workspace', ['stored'], validate), rejectFormat)
-  await assert.rejects(reopened.revert('workspace', ['stored'], 'revert', true, validate), rejectFormat)
   await assert.rejects(reopened.prepare('workspace', 'new', [{ absolutePath: path, rootPath: root, before: null, after: raw }]), rejectFormat)
   await assert.rejects(reopened.delete('workspace', ['stored']), rejectFormat)
   assert.deepEqual(await readFile(join(gitDir, 'config')), previousConfig)
@@ -310,56 +288,6 @@ test('history reads metadata from one immutable commit when a call ref changes c
     assert.equal(moved, true)
   } finally { mock.mock.restore(); syncBuiltinESMExports() }
 })
-
-for (const failure of ['first-write', 'second-write', 'observe', 'persist', 'after-write'] as const) {
-  test(`failed revert records the observed outcome and preserves its write error (${failure})`, async t => {
-    const { history, root, path } = await setup(t)
-    const second = join(root, 'second.txt')
-    const paths = failure === 'after-write' ? [path] : [path, second]
-    const before = Buffer.from('original')
-    const after = Buffer.from('changed')
-    const record = await history.prepare('workspace', 'change', paths.map(absolutePath => ({ absolutePath, rootPath: root, before, after })))
-    for (const target of paths) await writeFile(target, after)
-    await history.markCommitted(record)
-    const writeFailure = new Error('injected file write failure')
-    const originalRename = fs.rename
-    const originalRead = fs.readFile
-    const originalSpawn = childProcess.spawn
-    let failed = false
-    const rename = t.mock.method(fs, 'rename', async (...args: Parameters<typeof fs.rename>) => {
-      if (args[1] === (failure === 'first-write' || failure === 'after-write' ? path : second)) {
-        if (failure === 'after-write') await originalRename(...args)
-        failed = true
-        throw writeFailure
-      }
-      return originalRename(...args)
-    })
-    const read = t.mock.method(fs, 'readFile', (...args: Parameters<typeof fs.readFile>) => {
-      if (failure === 'observe' && failed && args[0] === path) throw new Error('injected observation failure')
-      return originalRead(...args)
-    })
-    const spawn = t.mock.method(childProcess, 'spawn', (...args: Parameters<typeof childProcess.spawn>) => {
-      if (failure === 'persist' && failed && args[1].includes('fast-import')) throw new Error('injected state failure')
-      return originalSpawn(...args)
-    })
-    syncBuiltinESMExports()
-    try {
-      await assert.rejects(history.revert('workspace', ['change'], 'revert', false, target => Promise.resolve(target)), error => error === writeFailure)
-    } finally {
-      rename.mock.restore(); read.mock.restore(); spawn.mock.restore(); syncBuiltinESMExports()
-    }
-    const stored = await history.read('workspace', 'revert')
-    assert.equal(stored?.status, failure === 'first-write' ? 'ABORTED' : failure === 'after-write' ? 'COMMITTED' : failure === 'second-write' ? 'UNKNOWN' : 'PREPARED')
-    assert.deepEqual(await readFile(path), failure === 'first-write' ? after : before)
-    if (failure !== 'after-write') assert.deepEqual(await readFile(second), after)
-    if (failure === 'second-write' || failure === 'observe' || failure === 'persist') {
-      const described = await history.describe('workspace', ['revert'], target => Promise.resolve(target))
-      assert.equal(described.calls[0]?.status, 'UNKNOWN')
-      assert.ok(described.conflicts.some(conflict => conflict.reason === 'unresolved'))
-      assert.equal(described.revertable, false)
-    }
-  })
-}
 
 test('history initializes an empty sequence and rejects corrupt, exhausted or missing counters over existing history', async t => {
   const { history, gitDir, prepare, path, root } = await setup(t)

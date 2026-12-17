@@ -2,7 +2,7 @@ import { RequestError } from './request-error.js'
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
-import { access, mkdir, readFile, readdir, unlink } from 'node:fs/promises'
+import { access, mkdir, readFile, readdir } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { writeAtomic } from './filesystem.js'
 import type { IdleMaintenance } from './idle-maintenance.js'
@@ -64,27 +64,6 @@ export interface PendingChange {
   readonly after: Buffer | null
 }
 
-export interface RevertedFile {
-  readonly callId: string
-  readonly path: string
-  readonly action: 'restored' | 'deleted'
-}
-
-export interface RevertConflict {
-  readonly callId: string
-  readonly path: string
-  // content_changed: the file no longer holds what the Call left behind, so restoring would
-  // discard something this history does not know about.
-  // unresolved: the record could not be resolved to a known outcome (see resolvePending()).
-  // missing_record: no history for that Call id in this Workspace.
-  // no_history: this Workspace has no history store at all, so nothing here was ever recorded or the
-  // state directory was replaced. Distinct from missing_record because the remedy is different.
-  // outside_workspace: the recorded path is no longer inside the declared Workspace roots. Unlike
-  // the others this is a containment failure, so `force` must never override it.
-  // path_changed: the recorded path now resolves to a different file.
-  readonly reason: 'content_changed' | 'unresolved' | 'missing_record' | 'no_history' | 'outside_workspace' | 'path_changed'
-}
-
 export interface DescribedCall {
   readonly callId: string
   readonly found: boolean
@@ -94,46 +73,20 @@ export interface DescribedCall {
 }
 
 export interface DescribeOutcome {
-  readonly revertable: boolean
   readonly calls: readonly DescribedCall[]
-  readonly conflicts: readonly RevertConflict[]
-  // The net effect on each path if the revert ran right now.
-  readonly files: readonly { readonly path: string; readonly action: 'restored' | 'deleted' }[]
   readonly preview?: FileHistoryPreview
 }
 
 export interface FileHistoryPreview {
   readonly path: string
-  readonly currentHash: string
-  readonly targetHash: string
-  readonly currentText: string
-  readonly targetText: string
+  readonly afterHash: string
+  readonly beforeHash: string
+  readonly afterText: string
+  readonly beforeText: string
   readonly binary: boolean
   readonly truncated: boolean
-  readonly currentExists: boolean
-  readonly targetExists: boolean
-}
-
-interface RevertTarget {
-  readonly path: string
-  rootPath: string
-  oid: string | null
-}
-
-function revertedFile({ path, oid }: RevertTarget): Omit<RevertedFile, 'callId'> {
-  return { path, action: oid === null ? 'deleted' : 'restored' }
-}
-
-interface Plan {
-  readonly ordered: readonly { record: ChangeRecord; files: readonly RevertTarget[] }[]
-  readonly missing: readonly string[]
-  readonly target: ReadonlyMap<string, RevertTarget>
-  readonly conflicts: readonly RevertConflict[]
-}
-
-export interface RevertOutcome {
-  readonly calls: readonly { readonly callId: string; readonly files: readonly RevertedFile[] }[]
-  readonly conflicts: readonly RevertConflict[]
+  readonly afterExists: boolean
+  readonly beforeExists: boolean
 }
 
 // Identifiers arrive from Core and are used as a directory name and a Git ref component, so they
@@ -175,7 +128,7 @@ export class FileHistory {
   // interleave ref updates and sequence numbers with nothing coordinating them, so the second one
   // refuses to start rather than corrupting the first one's history.
   // Stable identity for this state directory, reported through Health. The directory holds the only
-  // copy of the file history: deleting it silently makes every earlier Call unrevertable, and without
+  // copy of the file history: deleting it loses all previous records, and without
   // an id that is indistinguishable from the history having been pruned. Callers can compare it
   // across restarts to notice a replacement.
   async identity(): Promise<{ readonly directory: string; readonly id: string; readonly createdAt: string }> {
@@ -287,7 +240,7 @@ export class FileHistory {
 
   // Drops the history for the given Calls. Deleting the ref is what makes the recorded objects
   // unreachable. Physical reclamation runs through the process's idle maintenance
-  // queue, not in the RPC. Core alone decides which Calls stop being revertable.
+  // queue, not in the RPC. Core alone decides when to remove Call history.
   delete(workspaceId: string, callIds: readonly string[], authorize: () => void = () => undefined): Promise<{ readonly deleted: number; readonly missing: number }> {
     return this.#withLock(workspaceId, () => { authorize(); return this.#delete(workspaceId, callIds, authorize) })
   }
@@ -347,8 +300,7 @@ export class FileHistory {
 
   // Resolves a PREPARED record left behind by a crash. Both object ids are recorded, so the
   // outcome is decidable by hashing what is on disk now: matching afterOid means the write landed,
-  // matching beforeOid means it did not, anything else is genuinely unknown and stays unrevertable
-  // unless the caller forces it. Never retried automatically.
+  // matching beforeOid means it did not. Other outcomes stay unknown.
   resolvePending(record: ChangeRecord, validate: (absolutePath: string) => Promise<string>): Promise<ChangeRecord> {
     return this.#withLock(record.workspaceId, async () => {
       const paths = record.status === 'PREPARED' ? await Promise.all(record.files.map(file => historyPath(file.absolutePath, validate))) : []
@@ -363,7 +315,7 @@ export class FileHistory {
   }
 
   // The same judgement without writing it down, so describe() stays a pure read: it can be polled
-  // by a UI without taking the Workspace lock or amending records. The next revert persists it.
+  // by a UI without taking the Workspace lock or amending records.
   async #statusOf(record: ChangeRecord, paths: readonly string[]): Promise<ChangeRecord> {
     if (record.status !== 'PREPARED') return record
     if (paths.length !== record.files.length) throw new Error('Prepared history paths were not validated.')
@@ -374,236 +326,40 @@ export class FileHistory {
     return { ...record, status: after ? 'COMMITTED' : before ? 'ABORTED' : 'UNKNOWN' }
   }
 
-  // Answers "what would RevertCall do right now" without doing it. Runs the identical simulation, so
-  // a clean preview and a failing revert cannot disagree about the same input. Read-only and
-  // unlocked; the answer is a snapshot that another writer can invalidate, which is why RevertCall
-  // re-runs the simulation itself instead of trusting a previous preview.
+  // Read both sides from immutable history, even if another edit has since changed the file.
   async describe(workspaceId: string, callIds: readonly string[], validate: (absolutePath: string) => Promise<string>, previewPath?: string): Promise<DescribeOutcome> {
-    if (!await exists(this.#gitDir(workspaceId))) {
-      if (previewPath !== undefined) throw new RequestError('The preview path is not part of this revert.')
-      return {
-        revertable: false,
-        calls: callIds.map((callId) => ({ callId, found: false, status: '' as const, sequence: 0, paths: [] })),
-        conflicts: callIds.map((callId) => ({ callId, path: '', reason: 'no_history' as const })),
-        files: []
-      }
-    }
-    const plan = await this.#plan(workspaceId, callIds, validate, (record, paths) => this.#statusOf(record, paths))
-    const described = [
-      ...plan.ordered.map(({ record, files }) => ({
-        callId: record.callId,
-        found: true,
-        status: record.status,
-        sequence: record.sequence,
-        paths: files.map(file => file.path)
-      })),
-      ...plan.missing.map((callId) => ({ callId, found: false, status: '' as const, sequence: 0, paths: [] }))
-    ]
+    const ids = [...new Set(callIds)]
+    if (previewPath !== undefined && ids.length !== 1) throw new RequestError('A file preview requires a single Call.')
+    const calls: DescribedCall[] = []
     let preview: FileHistoryPreview | undefined
-    if (previewPath !== undefined) {
-      const target = plan.target.get(previewPath)
-      if (target === undefined) throw new RequestError('The preview path is not part of this revert.')
-      const path = await historyPath(previewPath, validate)
-      const repository = await this.#repository(workspaceId)
-      const current = await read(path)
-      const destination = target.oid === null ? null : await this.#object(repository, target.oid)
-      if (target.oid !== null && destination === null) throw new Error('The file history target is missing.')
-      const currentPart = previewText(current)
-      const targetPart = previewText(destination)
-      const binary = currentPart.binary || targetPart.binary
-      preview = {
-        path,
-        currentHash: current === null ? '' : blobId(repository.hash, current),
-        targetHash: target.oid ?? '',
-        currentText: binary ? '' : currentPart.text,
-        targetText: binary ? '' : targetPart.text,
-        binary,
-        truncated: currentPart.truncated || targetPart.truncated,
-        currentExists: current !== null,
-        targetExists: destination !== null
-      }
-    }
-    return {
-      revertable: plan.conflicts.length === 0 && plan.target.size > 0,
-      calls: described,
-      conflicts: plan.conflicts,
-      files: Array.from(plan.target.values(), revertedFile),
-      ...(preview === undefined ? {} : { preview })
-    }
-  }
-
-  // Restores the files touched by the given Calls to their pre-Call state.
-  //
-  // Preflight is a full simulation before anything is written, and it is all or nothing. Records
-  // are walked newest first; each path carries an expected content id, starting from what is on
-  // disk now and becoming that record's beforeOid once applied. A record only applies if the
-  // expected id equals its afterOid, so reverting a Call whose file was changed afterwards -- by a
-  // user, a terminal command, or by another Call the caller did not include -- reports a conflict
-  // instead of writing over it. The old Core-side patch mechanism applied blindly whenever the
-  // line count happened to match.
-  //
-  // Each path is then written once, to its final state, and the revert itself is recorded as a new
-  // change under its own Call id, so a revert can be reverted.
-  async revert(
-    workspaceId: string,
-    callIds: readonly string[],
-    revertCallId: string,
-    force: boolean,
-    validate: (absolutePath: string) => Promise<string>,
-    authorize: () => void = () => undefined
-  ): Promise<RevertOutcome> {
-    // Which files a revert writes is only known after reading its records, and reads need no lock, so
-    // the lock set is computed first and every affected file is locked before the Workspace lock is
-    // taken. That keeps the acquisition order identical to a write (files, then Workspace): a revert
-    // can never hold the Workspace lock while waiting for a file, so the two cannot deadlock. Sorting
-    // and de-duplicating by lock key stops two reverts from deadlocking against each other, and stops
-    // one revert from trying to take the same lock twice when two of its paths fold to one key.
-    const keys = new Set<string>()
-    if (await exists(this.#gitDir(workspaceId))) {
-      for (const callId of callIds) {
-        const stored = await this.read(workspaceId, callId)
-        for (const file of stored?.files ?? []) keys.add(pathKey(file.absolutePath))
-      }
-    }
-    const ordered = [...keys].sort()
-    return this.#withPaths(ordered, 0, () => this.#withLock(workspaceId, () => { authorize(); return this.#revert(workspaceId, callIds, revertCallId, force, validate, keys, authorize) }))
-  }
-
-  #withPaths<T>(keys: readonly string[], index: number, action: () => Promise<T>): Promise<T> {
-    const key = keys[index]
-    if (key === undefined) return action()
-    return this.#serializeKey(key, () => this.#withPaths(keys, index + 1, action))
-  }
-
-  // Walks the requested records newest first and works out, per path, whether the revert can apply.
-  // Each path carries an expected content id: it starts as what is on disk now and becomes that
-  // record's beforeOid once applied, so the chain is checked as a whole. A record only applies if
-  // the expected id equals its afterOid -- reverting a Call whose file changed afterwards, or
-  // skipping a Call in the middle of a chain, produces a conflict instead of an incoherent file.
-  //
-  // `resolve` decides whether a PREPARED record's resolution is persisted (revert) or merely
-  // computed (describe).
-  async #plan(
-    workspaceId: string,
-    callIds: readonly string[],
-    validate: (absolutePath: string) => Promise<string>,
-    resolve: (record: ChangeRecord, paths: readonly string[]) => Promise<ChangeRecord>
-  ): Promise<Plan> {
-    const conflicts: RevertConflict[] = []
-    const records: { record: ChangeRecord; paths: readonly { path: string | null; reason: 'outside_workspace' | 'path_changed' }[] }[] = []
-    const missing: string[] = []
-    for (const callId of callIds) {
-      const stored = await this.read(workspaceId, callId)
-      if (stored === null) {
-        missing.push(callId)
-        conflicts.push({ callId, path: '', reason: 'missing_record' })
+    for (const callId of ids) {
+      const record = await this.read(workspaceId, callId)
+      if (record === null) {
+        calls.push({ callId, found: false, status: '', sequence: 0, paths: [] })
         continue
       }
-      const paths = await Promise.all(stored.files.map(async file => {
-        try { return { path: await historyPath(file.absolutePath, validate), reason: 'outside_workspace' as const } }
-        catch (error) { return { path: null, reason: error instanceof RequestError && error.kind === 'conflict' ? 'path_changed' as const : 'outside_workspace' as const } }
-      }))
-      const safePaths = paths.flatMap(entry => entry.path === null ? [] : [entry.path])
-      const record = safePaths.length === paths.length ? await resolve(stored, safePaths) : stored
-      records.push({ record, paths })
-    }
-    const repository = await this.#repository(workspaceId)
-    records.sort((left, right) => right.record.sequence - left.record.sequence)
-    const target = new Map<string, RevertTarget>()
-    const touched = new Map<string, RevertTarget[]>()
-    const ordered: { record: ChangeRecord; files: RevertTarget[] }[] = []
-    for (const { record, paths } of records) {
-      // Repeated call ids retain their individual rows and share their file list.
-      const files = touched.get(record.callId) ?? []
-      touched.set(record.callId, files)
-      ordered.push({ record, files })
-      for (const [index, file] of record.files.entries()) {
-        // Re-validated against the Workspace roots as they are now, not as they were when the
-        // record was written, and the confirmed path is what gets written: WorkspaceFiles stays the
-        // only path authority even though the path came out of the history store. A path that has
-        // since fallen outside the Workspace is reported, not written and not thrown, so one drifted
-        // record cannot fail the whole request.
-        const entry = paths[index]
-        const path = entry?.path
-        if (path === null || path === undefined) {
-          conflicts.push({ callId: record.callId, path: file.absolutePath, reason: entry?.reason ?? 'outside_workspace' })
-          continue
-        }
-        // All calls touching this path share its final destination. A null OID means
-        // the previous step deleted the file, so only the first step reads the disk.
-        const destination = target.get(path) ?? { path, rootPath: file.rootPath, oid: await currentOid(repository.hash, path) }
-        if (record.status === 'UNKNOWN') conflicts.push({ callId: record.callId, path, reason: 'unresolved' })
-        else if (destination.oid !== file.afterOid) conflicts.push({ callId: record.callId, path, reason: 'content_changed' })
-        destination.oid = file.beforeOid
-        destination.rootPath = file.rootPath
-        target.set(path, destination)
-        files.push(destination)
+      const paths = await Promise.all(record.files.map(file => historyPath(file.absolutePath, validate)))
+      const { status, sequence } = await this.#statusOf(record, paths)
+      calls.push({ callId, found: true, status, sequence, paths })
+      if (previewPath === undefined) continue
+      const change = record.files[paths.indexOf(previewPath)]
+      if (!change) continue
+      const part = async (oid: string | null) => {
+        const bytes = oid === null ? null : await this.readBlob(workspaceId, oid)
+        if (oid !== null && bytes === null) throw new Error('File history content is missing.')
+        return previewText(bytes)
+      }
+      const before = await part(change.beforeOid)
+      const after = await part(change.afterOid)
+      const binary = before.binary || after.binary
+      preview = {
+        path: previewPath, beforeHash: change.beforeOid ?? '', afterHash: change.afterOid ?? '',
+        beforeText: binary ? '' : before.text, afterText: binary ? '' : after.text, binary,
+        truncated: before.truncated || after.truncated, beforeExists: change.beforeOid !== null, afterExists: change.afterOid !== null
       }
     }
-    return { ordered, missing, target, conflicts }
-  }
-
-  async #revert(
-    workspaceId: string,
-    callIds: readonly string[],
-    revertCallId: string,
-    force: boolean,
-    validate: (absolutePath: string) => Promise<string>,
-    locked: ReadonlySet<string>,
-    authorize: () => void
-  ): Promise<RevertOutcome> {
-    // No store for this Workspace at all: say so rather than reporting every Call as individually
-    // absent, which reads like the Calls were pruned instead of the store being missing.
-    if (!await exists(this.#gitDir(workspaceId))) {
-      return { calls: [], conflicts: callIds.map((callId) => ({ callId, path: '', reason: 'no_history' as const })) }
-    }
-    const repository = await this.#repository(workspaceId)
-    const { ordered, target, conflicts } = await this.#plan(workspaceId, callIds, validate, (record, paths) => this.#resolvePending(record, paths))
-    // `force` waives content_changed and unresolved -- both are "the file is not what we recorded",
-    // which is the user's call to override. It never waives containment or a changed target path.
-    const blocked = conflicts.some((entry) => entry.reason === 'outside_workspace' || entry.reason === 'path_changed')
-    if (blocked || (conflicts.length > 0 && !force)) return { calls: [], conflicts }
-    if (target.size === 0) return { calls: [], conflicts }
-    // Self-check on the invariant above: the lock set was computed before the Workspace lock, so a
-    // record that appeared in between would produce a path this call never locked. Core prevents that
-    // (a Call cannot be executing and being reverted at once) but resting on an argument is not the
-    // same as checking, and writing a file unlocked is exactly what this is meant to prevent.
-    for (const path of target.keys()) {
-      if (!locked.has(pathKey(path))) throw new Error('The history changed while the revert was being prepared; nothing was written.')
-    }
-    const changes: PendingChange[] = []
-    for (const { path: absolutePath, rootPath, oid } of target.values()) {
-      const before = await read(absolutePath)
-      const after = oid === null ? null : await this.#object(repository, oid)
-      if (oid !== null && after === null) throw new Error('A recorded object is missing from the history store.')
-      changes.push({ absolutePath, rootPath, before, after })
-    }
-    const record = await this.#prepare(workspaceId, revertCallId, changes, null)
-    try {
-      for (const change of changes) {
-        authorize()
-        if (change.after === null) await remove(change.absolutePath)
-        else await writeAtomic(change.absolutePath, change.after, false, authorize)
-      }
-    } catch (error) {
-      // A later file may fail after earlier files were restored. Judge the bytes
-      // under the existing Workspace lock; taking resolvePending's lock here
-      // would deadlock. If observation or persistence fails, leave the last
-      // durable record available for recovery and preserve the write failure.
-      try {
-        const paths = await Promise.all(record.files.map(file => historyPath(file.absolutePath, validate)))
-        await this.#resolvePending(record, paths)
-      } catch { /* The original write error takes precedence. */ }
-      throw error
-    }
-    await this.#restatus(record, 'COMMITTED')
-    return {
-      calls: ordered.map(({ record, files }) => ({
-        callId: record.callId,
-        files: files.map(file => ({ callId: record.callId, ...revertedFile(file) }))
-      })),
-      conflicts
-    }
+    if (previewPath !== undefined && !preview) throw new RequestError('The preview path is not recorded for this Call.')
+    return { calls, ...(preview === undefined ? {} : { preview }) }
   }
 
   async #delete(workspaceId: string, callIds: readonly string[], authorize: () => void): Promise<{ readonly deleted: number; readonly missing: number }> {
@@ -650,7 +406,7 @@ export class FileHistory {
   }
 
   // Serializes everything that mutates one Workspace's history: sequence allocation, record writes,
-  // status transitions, revert and gc. `git fast-import` sets refs without compare-and-swap, so
+  // status transitions and gc. `git fast-import` sets refs without compare-and-swap, so
   // ordering has to come from here. Combined with lock(), one Workspace has exactly one writer.
   // Reads (read/readBlob) are left unlocked -- Git object reads are safe against concurrent writes.
   #withLock<T>(workspaceId: string, action: () => Promise<T>, background = false): Promise<T> {
@@ -754,8 +510,7 @@ export class FileHistory {
     })
   }
 
-  // Per-Workspace monotonic sequence, used to order a revert without depending on Core's clock or
-  // on the order the caller listed Call ids in. Callers hold the Workspace lock, so the
+  // The per-Workspace sequence orders changes independently of Core's clock. Callers hold the Workspace lock, so the
   // read-increment-write needs no further coordination inside this process.
   async #nextSequence(workspaceId: string, repository: Repository): Promise<number> {
     const path = resolve(this.stateRoot, 'workspaces', workspaceId, 'sequence')
@@ -925,14 +680,6 @@ async function read(path: string): Promise<Buffer | null> {
   } catch (error) {
     if (missing(error)) return null
     throw error
-  }
-}
-
-async function remove(path: string): Promise<void> {
-  try {
-    await unlink(path)
-  } catch (error) {
-    if (!missing(error)) throw error
   }
 }
 
