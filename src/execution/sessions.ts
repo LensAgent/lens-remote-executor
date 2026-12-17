@@ -1,3 +1,7 @@
+import { randomUUID } from 'node:crypto'
+import { closeSync, openSync, readSync, unlinkSync, writeSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { Writable } from 'node:stream'
 import { checkTerminalInput, commandPageBytes } from './limits.js'
 import type { ExecutionGrant } from '../execution-grants.js'
@@ -12,7 +16,7 @@ function scope(grant: ExecutionGrant): string {
     grant.projectId, grant.taskId, grant.agentId, grant.workspaceId, grant.roots])
 }
 
-export class ResourceSessions<T> {
+export class ResourceSessions<T extends { close(): void }> {
   readonly #items = new Map<string, { scope: string; full: boolean; value: T; expires?: NodeJS.Timeout }>()
 
   add(id: string, grant: ExecutionGrant, value: T): void {
@@ -20,8 +24,7 @@ export class ResourceSessions<T> {
     if (this.#items.size >= 64) {
       const done = [...this.#items].find(([, entry]) => entry.expires)
       if (!done) throw new RequestError('Resource sessions are busy.', 'failed_precondition')
-      clearTimeout(done[1].expires)
-      this.#items.delete(done[0])
+      this.#remove(done[0])
     }
     this.#items.set(id, { scope: scope(grant), full: grant.fullAccess, value })
   }
@@ -29,6 +32,12 @@ export class ResourceSessions<T> {
   get(id: string, grant: ExecutionGrant): T {
     const item = this.#items.get(id)
     if (!item || item.scope !== scope(grant) || (item.full && !grant.fullAccess)) throw new RequestError('Resource session unavailable.', 'failed_precondition')
+    if (item.expires) {
+      // Keep active readers ahead of idle sessions during a multi-page archive.
+      item.expires.refresh()
+      this.#items.delete(id)
+      this.#items.set(id, item)
+    }
     return item.value
   }
 
@@ -38,17 +47,42 @@ export class ResourceSessions<T> {
   }
 
   finish(id: string, keep: boolean): void {
-    if (!keep) { this.#items.delete(id); return }
+    if (!keep) return this.#remove(id)
     const item = this.#items.get(id)
-    if (item) item.expires = setTimeout(() => this.#items.delete(id), 300000).unref()
+    if (item) item.expires = setTimeout(() => this.#remove(id), 300000).unref()
+  }
+
+  clear(): void {
+    for (const id of this.#items.keys()) this.#remove(id)
+  }
+
+  #remove(id: string): void {
+    const item = this.#items.get(id)
+    if (!item) return
+    clearTimeout(item.expires)
+    this.#items.delete(id)
+    item.value.close()
   }
 }
 
-// Cursors count bytes since launch. Fixed-size blocks bound metadata even for
-// commands writing one byte at a time. Only an acknowledged prefix is freed.
+// Keep acknowledged blocks outside the unread buffer until Core can archive
+// the final result. An unlinked file disappears even on unexpected process exit.
+function temporaryOutput(): number {
+  const path = join(tmpdir(), 'lens-output-' + randomUUID())
+  const fd = openSync(path, 'wx+', 0o600)
+  try {
+    unlinkSync(path)
+    return fd
+  } catch (error) {
+    closeSync(fd)
+    throw error
+  }
+}
+
 const blockSize = 64 * 1024
 class OutputStream {
   readonly #blocks = new Map<number, Buffer>()
+  #file: number | undefined
   start = 0
   end = 0
   truncated = false
@@ -67,19 +101,43 @@ class OutputStream {
   }
 
   acknowledge(offset: number): void {
-    for (let i = Math.floor(this.start / blockSize); i < Math.floor(offset / blockSize); i++) this.#blocks.delete(i)
+    while (Math.floor(this.start / blockSize) < Math.floor(offset / blockSize)) {
+      const index = Math.floor(this.start / blockSize)
+      const block = this.#blocks.get(index)
+      if (!block) throw new Error('Missing command output block.')
+      const fd = this.#file ??= temporaryOutput()
+      let written = 0
+      while (written < blockSize) {
+        const n = writeSync(fd, block, written, blockSize - written, index * blockSize + written)
+        if (!n) throw new Error('Failed to save command output.')
+        written += n
+      }
+      this.#blocks.delete(index)
+      this.start = (index + 1) * blockSize
+    }
     this.start = Math.max(this.start, offset)
   }
 
-  read(cursor: number, size: number, running: boolean) {
-    const offset = Math.max(cursor, this.start)
+  close(): void {
+    if (this.#file !== undefined) closeSync(this.#file)
+    this.#file = undefined
+    this.#blocks.clear()
+  }
+
+  read(cursor: number, size: number, running: boolean, transcript: boolean) {
+    const offset = transcript ? cursor : Math.max(cursor, this.start)
     const data = Buffer.allocUnsafe(Math.min(this.end - offset, size))
     let length = 0
     while (length < data.length) {
       const position = offset + length
       const block = this.#blocks.get(Math.floor(position / blockSize))
-      if (!block) throw new Error('Missing command output block.')
-      length += block.copy(data, length, position % blockSize)
+      if (block) length += block.copy(data, length, position % blockSize)
+      else {
+        if (this.#file === undefined) throw new Error('Missing command output block.')
+        const n = readSync(this.#file, data, length, data.length - length, position)
+        if (!n) throw new Error('Failed to read command output.')
+        length += n
+      }
     }
     const more = offset + length < this.end
     // Hold an incomplete UTF-8 sequence for the next page or process write.
@@ -90,7 +148,7 @@ class OutputStream {
       const bytes = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1
       if (i >= 0 && i + bytes > length) length = i
     }
-    return { text: data.toString('utf8', 0, length), next: offset + length, more, expired: cursor < this.start }
+    return { text: data.toString('utf8', 0, length), next: offset + length, more, expired: cursor < offset }
   }
 }
 
@@ -127,6 +185,11 @@ export class CommandSession implements ProcessObserver {
     this.#result = result
   }
 
+  close(): void {
+    this.#output.stdout.close()
+    this.#output.stderr.close()
+  }
+
   describe(): RecordValue {
     const { stdout, stderr } = this.#output
     return { ...this.details, ...this.#status(), interactive: this.interactive, started_at: this.#startedAt,
@@ -135,19 +198,24 @@ export class CommandSession implements ProcessObserver {
 
   async control(request: RecordValue): Promise<RecordValue> {
     const { stdout, stderr } = this.#output
-    const cursor = typeof request.cursor === 'string' && request.cursor ? request.cursor : `${stdout.start}:${stderr.start}`
+    const transcript = request.transcript === true
+    if (transcript && !this.#result) throw new RequestError('The process is still running.', 'failed_precondition')
+    if (transcript && (request.acknowledge || request.stop || request.stdin || request.eof)) {
+      throw new RequestError('Transcript reads cannot control the process or acknowledge output.')
+    }
+    const cursor = typeof request.cursor === 'string' && request.cursor ? request.cursor : transcript ? '0:0' : `${stdout.start}:${stderr.start}`
     const [out, err] = cursor.split(':').map(Number)
     if (!/^\d+:\d+$/u.test(cursor) || out === undefined || err === undefined || out > stdout.end || err > stderr.end) {
       throw new RequestError('Invalid output cursor.')
     }
     const input = typeof request.stdin === 'string' ? request.stdin : ''
     checkTerminalInput(input)
+    if (request.stop === true && (input || request.eof)) throw new RequestError('Cannot send input while stopping.')
     if (request.acknowledge === true) {
       stdout.acknowledge(out)
       stderr.acknowledge(err)
     }
     if (request.stop === true) {
-      if (request.stdin || request.eof) throw new RequestError('Cannot send input while stopping.')
       this.#stop?.()
     } else if (request.stdin || request.eof) {
       const stdin = this.#stdin
@@ -159,8 +227,9 @@ export class CommandSession implements ProcessObserver {
       } finally { this.#writing = false }
     }
     const errorBudget = Math.min(commandPageBytes / 2, stderr.end - err)
-    const output = stdout.read(out, commandPageBytes - errorBudget, !this.#result)
-    const error = stderr.read(err, commandPageBytes - (output.next - Math.max(out, stdout.start)), !this.#result)
+    const output = stdout.read(out, commandPageBytes - errorBudget, !this.#result, transcript)
+    const used = output.next - (transcript ? out : Math.max(out, stdout.start))
+    const error = stderr.read(err, commandPageBytes - used, !this.#result, transcript)
     return { ...this.#status(), cursor: `${output.next}:${error.next}`,
       stdout: output.text, stderr: error.text, has_more: output.more || error.more, cursor_expired: output.expired || error.expired }
   }
