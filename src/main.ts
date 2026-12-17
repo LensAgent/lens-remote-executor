@@ -29,6 +29,7 @@ import { runSearch, type Match } from './search-worker.js'
 import { RequestError } from './request-error.js'
 import { FileHistory, type ReplyValue } from './history.js'
 import { runProcess, processEnvironment } from './execution/process.js'
+import { CommandSession, ResourceSessions } from './execution/sessions.js'
 import { commandLimits } from './execution/limits.js'
 import { discoverShells, loadShellConfig, shellInvocation } from './execution/shells.js'
 import { drainServer } from './shutdown.js'
@@ -147,6 +148,7 @@ if (!loopback(host) && process.env.EXECUTOR_TLS_ENABLED !== 'true') throw new Er
 // in step with the same constant in lens-core's src/adapters/executor.ts.
 const maxMessageBytes = 16 * 1024 * 1024
 let stopping = false
+const commandSessions = new ResourceSessions<CommandSession>()
 const commandControllers = new Set<AbortController>()
 const server = new grpc.Server({
   'grpc.max_concurrent_streams': 128,
@@ -255,7 +257,7 @@ server.addService(loaded.lens.executor.v1.Executor.service, {
   }),
   glob: unary(async (request, signal) => runSearch(signal, match => search('glob', request, signal, match))),
   grep: unary(async (request, signal) => runSearch(signal, match => search('grep', request, signal, match))),
-  runCommand: unary(async (request, signal) => processResponse(await command(request, signal))),
+  runCommand: unary(command),
   listShells: unary(async (request, signal) => {
     await files.validateRoots(strings(request.workspace_paths))
     return discoverShells(signal, configuredShells)
@@ -391,7 +393,7 @@ function scopedFiles(principal: PairRecord, method?: string, request: ObjectValu
 let rejectionWindowEnd = 0
 let rejectionCount = 0
 
-function unary(handler: (request: ObjectValue, signal: AbortSignal, clientId?: string) => Promise<ObjectValue> | ObjectValue): (call: UnaryCall, callback: Callback) => void {
+function unary(handler: (request: ObjectValue, signal: AbortSignal, clientId: string | undefined, rpc: UnaryCall) => Promise<ObjectValue> | ObjectValue): (call: UnaryCall, callback: Callback) => void {
   return (call, callback) => {
     // Awaited rather than checked synchronously: approving a client on first contact writes the pair file, and
     // the handler must not run until that decision has been made.
@@ -459,7 +461,7 @@ function unary(handler: (request: ObjectValue, signal: AbortSignal, clientId?: s
           assertAuthorization()
           // Check before history idempotency replay too: revocation must not expose old write receipts.
           if (['EditFile', 'PatchFile'].includes(method)) await files.canonical(strings(request.workspace_paths), string(request.path), request.full_access === true)
-          return handler(request, controller.signal, principal.client_id)
+          return handler(request, controller.signal, principal.client_id, call)
         })
         let response = await (grant === undefined ? execute() : authorizationContext.run({ grant, method }, execute))
         if (grant) grants.assert(grant, method)
@@ -641,7 +643,11 @@ function ignoreStatus(statuses: ReadonlySet<IgnoreStatus>): string {
   return statuses.size > 1 ? 'mixed' : statuses.values().next().value ?? 'not_checked'
 }
 
-async function command(request: ObjectValue, signal: AbortSignal): ReturnType<typeof runProcess> {
+async function command(request: ObjectValue, signal: AbortSignal, _client: string | undefined, rpc: UnaryCall): Promise<ObjectValue> {
+  const grant = authorizationContext.getStore()?.grant
+  if (!grant) throw new RequestError('Command requires authorization.')
+  const id = optionalString(request.session_id) ?? randomUUID()
+  if (request.control === true) return commandSessions.get(id, grant).control(request)
   const limits = commandLimits(request)
   const roots = (await files.validateRoots(strings(request.workspace_paths))).paths
   const fullAccess = request.full_access === true
@@ -657,27 +663,22 @@ async function command(request: ObjectValue, signal: AbortSignal): ReturnType<ty
   }
   signal.throwIfAborted()
   assertAuthorization()
-  return runProcess(
-    executable,
-    args,
-    cwd,
-    limits.timeoutMs,
-    limits.outputLimitBytes,
-    signal,
-    stringRecord(request.env)
-  )
-}
-
-function processResponse(result: Awaited<ReturnType<typeof runProcess>>): ObjectValue {
-  if (result.startError !== null) throw new RequestError('Could not start the executable. Check its name and execute permission.', 'failed_precondition')
-  return {
-    exit_code: result.exitCode,
-    signal: result.signal ?? (result.timedOut ? 'TIMEOUT' : result.cancelled ? 'CANCELLED' : ''),
-    stdout: result.stdout,
-    stderr: result.stderr,
-    duration_ms: Math.round(result.durationMs),
-    stdout_truncated: result.stdoutTruncated,
-    stderr_truncated: result.stderrTruncated
+  const session = new CommandSession(id, request.interactive === true, () => {
+    if (signal.aborted) return
+    const metadata = new grpc.Metadata()
+    metadata.set('x-lens-session-id', id)
+    rpc.sendMetadata(metadata)
+  })
+  commandSessions.add(id, grant, session)
+  let keep = false
+  try {
+    const result = await runProcess(executable, args, cwd, limits.timeoutMs, limits.outputLimitBytes, signal, stringRecord(request.env), session)
+    if (result.startError !== null) throw new RequestError('Could not start the executable. Check its name and execute permission.', 'failed_precondition')
+    session.finish(result)
+    keep = !signal.aborted
+    return await session.control({})
+  } finally {
+    commandSessions.finish(id, keep)
   }
 }
 

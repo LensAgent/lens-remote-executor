@@ -42,12 +42,13 @@ test('service pairs, grants a workspace search and drains through the Shutdown R
     metadata.set('x-lens-client-mac', '02:00:00:00:00:01')
     metadata.set('x-lens-hardware-id', 'integration-fixture')
     metadata.set('x-lens-core-boot-id', 'fixture-boot')
-    const rpc = (name: string, input: Record<string, unknown> = {}) => {
+    const rpc = (name: string, input: Record<string, unknown> = {}, ready?: (metadata: grpc.Metadata) => void) => {
       const method = definition[name]
       assert.ok(method)
       return new Promise<Record<string, unknown>>((resolve, reject) => {
-        client.makeUnaryRequest(method.path, method.requestSerialize, method.responseDeserialize, input, metadata,
+        const request = client.makeUnaryRequest(method.path, method.requestSerialize, method.responseDeserialize, input, metadata,
           { deadline: Date.now() + 5000 }, (error, value) => error ? reject(error) : resolve(value as Record<string, unknown>))
+        if (ready) request.once('metadata', ready)
       })
     }
     const identity = await rpc('Identity')
@@ -74,6 +75,30 @@ test('service pairs, grants a workspace search and drains through the Shutdown R
     assert.ok(selected)
     const result = await rpc('RunCommand', { workspace_paths: [workspace], cwd: '.', command: 'console.log("quoted script with spaces")', shell_executable_path: selected.executable })
     assert.equal(String(result.stdout).trim(), 'quoted script with spaces')
+    const session = { workspace_paths: [workspace], session_id: 'echo' }
+    const ready = Promise.withResolvers<grpc.Metadata>()
+    const running = rpc('RunCommand', { ...session, interactive: true, command: process.execPath,
+      args: ['-e', "process.stdin.on('data', b => process.stdout.write(b)).on('end', () => console.error('bye'))"] }, ready.resolve)
+    assert.deepEqual((await ready.promise).get('x-lens-session-id'), ['echo'])
+    const io = (args: Record<string, unknown>) => rpc('RunCommand', { ...session, ...args, control: true })
+    let snapshot = await io({ stdin: '中文' })
+    for (let i = 0; !snapshot.stdout && i < 100; i++) { await delay(10); snapshot = await io({}) }
+    assert.equal(snapshot.stdout, '中文')
+    assert.equal(snapshot.running, true)
+    await io({ stdin: '!', eof: true })
+    const completed = await running
+    const delta = await io({ cursor: snapshot.cursor })
+    assert.equal(delta.stdout, '!')
+    assert.equal(String(delta.stderr).trim(), 'bye')
+    assert.equal(completed.stdout, '中文!')
+    assert.equal(completed.exit_code, 0)
+    await assert.rejects(io({ stdin: 'late' }), /closed/)
+    const stopReady = Promise.withResolvers<grpc.Metadata>()
+    const stopped = rpc('RunCommand', { ...session, session_id: 'stop', interactive: true, command: process.execPath,
+      args: ['-e', 'setInterval(()=>{}, 1000)'] }, stopReady.resolve)
+    await stopReady.promise
+    await io({ session_id: 'stop', stop: true })
+    assert.equal((await stopped).signal, 'CANCELLED')
     const results = await rpc('Grep', { path: '.', workspace_paths: [workspace], pattern: 'found', literal: true })
     assert.equal(results.count, 1)
     assert.equal((results.matches as { text: string }[])[0]?.text, 'found in workspace')
