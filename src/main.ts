@@ -197,15 +197,30 @@ server.addService(loaded.lens.executor.v1.Executor.service, {
     setImmediate(() => { stopGracefully() })
     return { status: 'stopping', ...identitySummary() }
   }),
-  readFile: unary(async (request, signal) => ({
-    ...await files.read(strings(request.workspace_paths), string(request.path), request.full_access === true, range(request.max_bytes, 65536, 4, 262144), {
-      startLine: range(request.start_line, 1, 1, Number.MAX_SAFE_INTEGER),
-      maxLines: range(request.max_lines, 2000, 1, 10000),
-      offset: range(request.offset, 0, 0, Number.MAX_SAFE_INTEGER), textOnly: true,
-      directoryNulDelimited: request.directory_nul_delimited === true,
-      ...(typeof request.directory_digest === 'string' && request.directory_digest.length > 0 ? { directoryDigest: request.directory_digest } : {}), signal
+  readFile: unary(async (request, signal) => {
+    const paths = strings(request.workspace_paths)
+    const targets = request.files as ObjectValue[]
+    let remaining = range(request.max_bytes, 65536, 4, 262144)
+    const read = (target: ObjectValue) => files.read(paths, string(target.path), request.full_access === true, remaining, {
+      startLine: range(target.start_line, 1, 1, Number.MAX_SAFE_INTEGER),
+      maxLines: range(target.max_lines, 2000, 1, 10000),
+      offset: range(target.offset, 0, 0, Number.MAX_SAFE_INTEGER), textOnly: true,
+      directoryNulDelimited: target.directory_nul_delimited === true,
+      ...(optionalString(target.directory_digest) ? { directoryDigest: string(target.directory_digest) } : {}), signal
     })
-  })),
+    if (!targets.length) return { ...await read(request) }
+    if (targets.length > 128 || request.path || request.start_line || request.max_lines || request.offset || request.directory_digest || request.directory_nul_delimited) {
+      throw new RequestError('Use either one path with range options or up to 128 files with individual ranges.')
+    }
+    const pages = []
+    for (const target of targets) {
+      if (remaining < 4) break
+      const page = await read(target)
+      pages.push(page)
+      remaining -= Buffer.byteLength(page.content)
+    }
+    return { files: pages, truncated: pages.length < targets.length || pages.some(page => page.truncated) }
+  }),
   viewImage: unary(async (request) => files.viewImage(strings(request.workspace_paths), string(request.path), request.full_access === true)),
   editFile: unary(async (request, signal) => {
     const edits = fileEdits(request.edits, string(request.path))
@@ -469,7 +484,13 @@ function unary(handler: (request: ObjectValue, signal: AbortSignal, clientId?: s
         if (grant) grants.assert(grant, method)
         controller.signal.throwIfAborted()
         let receipt
-        if (call.getPath().endsWith('/ReadFile')) {
+        if (method === 'ReadFile' && Array.isArray(response.files)) {
+          const bytes = Buffer.from(JSON.stringify(response.files))
+          receipt = await evidence.capture(bytes, {
+            scope: 'returned_text', offset: 0, next_offset: bytes.length,
+            source_size_bytes: bytes.length, complete: !response.truncated
+          })
+        } else if (call.getPath().endsWith('/ReadFile')) {
           const bytes = Buffer.from(text(response.content), 'utf8')
           receipt = await evidence.capture(bytes, {
             scope: response.kind === 'directory' ? 'directory_listing' : 'returned_text',

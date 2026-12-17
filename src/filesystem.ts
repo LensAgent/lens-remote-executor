@@ -106,7 +106,7 @@ export class WorkspaceFiles {
     if (!Number.isSafeInteger(startLine) || startLine < 1 || !Number.isSafeInteger(maxLines) || maxLines < 1) throw new RequestError('Line numbers and limits must be positive integers.')
     if (!Number.isSafeInteger(position) || position < 0) throw new RequestError('offset must be a non-negative safe integer.')
     if (position !== 0 && startLine !== 1) throw new RequestError('Use start_line or offset, not both.')
-    if (options.directoryDigest !== undefined && (!options.directoryNulDelimited || !/^[0-9a-f]{64}$/u.test(options.directoryDigest))) throw new RequestError('directory_digest requires a NUL-delimited directory listing and a SHA-256 digest.')
+    if (options.directoryDigest !== undefined && !/^[0-9a-f]{64}$/u.test(options.directoryDigest)) throw new RequestError('directory_digest must be a SHA-256 digest.')
     if (options.directoryNulDelimited && position !== 0 && options.directoryDigest === undefined) throw new RequestError('directory_digest is required to continue a NUL-delimited directory listing.')
     options.signal?.throwIfAborted()
     const target = await this.existing(paths, path, fullAccess, false)
@@ -501,7 +501,7 @@ async function readDirectory(path: string, offset: number, startLine: number, ma
     || !names.every(name => cachedNames.has(name))) {
     const terminator = nulDelimited ? '\0' : '\n'
     const bytes = Buffer.from(names.length ? names.sort().join(terminator) + terminator : '')
-    listing = { path, nulDelimited, names: new Set(names), bytes, digest: nulDelimited ? createHash('sha256').update(bytes).digest('hex') : undefined }
+    listing = { path, nulDelimited, names: new Set(names), bytes, digest: createHash('sha256').update(names.join('\0')).digest('hex') }
     previousListing = bytes.length <= 8 * 1024 * 1024 && names.length <= 65536 ? listing : undefined
   }
   const { bytes, digest: directoryDigest } = listing

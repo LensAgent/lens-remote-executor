@@ -120,9 +120,30 @@ message ReadFileRequest {
   int32 max_bytes = 6; // Zero defaults to 65536; otherwise 4..262144.
   int64 offset = 7; // UTF-8 byte offset for continuation; excludes start_line > 1.
   bool directory_nul_delimited = 8; // Directory entries use NUL terminators instead of newlines.
+  repeated ReadTarget files = 10; // Mutually exclusive with path. max_bytes is shared in request order.
   string directory_digest = 9; // Required for nonzero NUL-delimited directory offsets.
 }
+message ReadTarget {
+  string path = 1;
+  int64 start_line = 2;
+  int32 max_lines = 3;
+  int64 offset = 4;
+  bool directory_nul_delimited = 5;
+  string directory_digest = 6;
+}
+message ReadPage {
+  string content = 1;
+  bool truncated = 2;
+  int64 offset = 3;
+  int64 next_offset = 4;
+  bool eof = 5;
+  int64 size_bytes = 6;
+  string kind = 7;
+  int64 total_entries = 8;
+  string directory_digest = 9;
+}
 message ReadFileResponse {
+  repeated ReadPage files = 11; // A prefix of the requested files. Evidence covers the batch as a whole.
   string content = 1;
   bool truncated = 2;
   int64 offset = 3;
