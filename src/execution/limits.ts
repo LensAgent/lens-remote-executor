@@ -1,14 +1,29 @@
 import { RequestError } from '../request-error.js'
 
-export const maximumCommandTimeoutMs = 30 * 60 * 1000
-// Invalid UTF-8 can expand to three bytes per input byte when decoded. Keep
-// even that response below the 16 MiB RPC limit, with room for its envelope.
-export const maximumCommandOutputBytes = 4 * 1024 * 1024
+export const maximumCommandTimeoutMs = 24 * 60 * 60 * 1000
+export const maximumCommandOutputBytes = 1024 ** 3
+export const commandPageBytes = 256 * 1024
 
 export function commandLimits(request: Readonly<Record<string, unknown>>): { timeoutMs: number; outputLimitBytes: number } {
   return {
-    timeoutMs: limit(request.timeout_ms, 120000, maximumCommandTimeoutMs, 'timeout_ms'),
-    outputLimitBytes: limit(request.output_limit_bytes, 1048576, maximumCommandOutputBytes, 'output_limit_bytes')
+    timeoutMs: limit(request.timeout_ms, 4 * 60 * 60 * 1000, maximumCommandTimeoutMs, 'timeout_ms'),
+    outputLimitBytes: limit(request.output_limit_bytes, 16 * 1024 ** 2, maximumCommandOutputBytes, 'output_limit_bytes')
+  }
+}
+
+// Match Lens Core estimateTokens(...).expected without depending on another checkout.
+export function checkTerminalInput(value: string): void {
+  let units = 0, run = 0, previous = ''
+  for (const ch of value) {
+    const kind = /\s/u.test(ch) ? 'space' : /[a-zA-Z0-9_]/u.test(ch) ? 'word' : ''
+    if (kind && kind === previous) {
+      if (run++ % 4 === 0) units++
+    } else {
+      run = 1
+      previous = kind
+      units += ch.length
+    }
+    if (units > 1500) throw new RequestError('Input exceeds 1500 estimated tokens.')
   }
 }
 

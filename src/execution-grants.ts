@@ -9,7 +9,7 @@ type Value = Readonly<Record<string, unknown>>
 export const RPC_PERMISSIONS: Readonly<Record<string, string>> = {
   ReadFile: 'file.read', ViewImage: 'file.read', Glob: 'file.read', Grep: 'file.read',
   EditFile: 'file.write', PatchFile: 'file.write', DescribeCallHistory: 'file.read',
-  RunCommand: 'process.execute', ListShells: 'process.execute', QueryTaskAudit: 'project.read', DeleteCallHistory: 'runtime.manage',
+  RunCommand: 'process.execute', ListTerminalSessions: 'process.execute', ListShells: 'process.execute', QueryTaskAudit: 'project.read', DeleteCallHistory: 'runtime.manage',
   ListAllowedParent: 'project.write', ValidateWorkspacePaths: 'project.write', OpenInFileManager: 'project.read', ChooseWorkspaceFolder: 'project.write'
 }
 export interface ExecutionGrant {

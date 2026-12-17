@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { commandLimits, maximumCommandOutputBytes, maximumCommandTimeoutMs } from './limits.ts'
+import { commandLimits, commandPageBytes, maximumCommandOutputBytes, maximumCommandTimeoutMs } from './limits.ts'
 import { runProcess } from './process.ts'
 
 test('command requests retain defaults and reject values outside server limits', () => {
-  assert.deepEqual(commandLimits({}), { timeoutMs: 120000, outputLimitBytes: 1048576 })
+  assert.deepEqual(commandLimits({}), { timeoutMs: 14400000, outputLimitBytes: 16777216 })
   assert.deepEqual(commandLimits({ timeout_ms: 0, output_limit_bytes: 0 }), commandLimits({}))
   assert.deepEqual(commandLimits({ timeout_ms: maximumCommandTimeoutMs, output_limit_bytes: maximumCommandOutputBytes }), {
     timeoutMs: maximumCommandTimeoutMs, outputLimitBytes: maximumCommandOutputBytes
@@ -15,7 +15,7 @@ test('command requests retain defaults and reject values outside server limits',
   }
   assert.throws(() => commandLimits({ timeout_ms: maximumCommandTimeoutMs + 1 }), /timeout_ms/u)
   assert.throws(() => commandLimits({ output_limit_bytes: maximumCommandOutputBytes + 1 }), /output_limit_bytes/u)
-  assert.ok(maximumCommandOutputBytes * 3 < 16 * 1024 * 1024)
+  assert.ok(commandPageBytes * 3 < 16 * 1024 * 1024)
 })
 
 test('noninteractive commands receive EOF on stdin', async () => {

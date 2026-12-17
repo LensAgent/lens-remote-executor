@@ -22,6 +22,7 @@ service Executor {
   rpc Glob(GlobRequest) returns (GlobResponse);
   rpc Grep(GrepRequest) returns (GrepResponse);
   rpc RunCommand(RunCommandRequest) returns (RunCommandResponse);
+  rpc ListTerminalSessions(ListTerminalSessionsRequest) returns (ListTerminalSessionsResponse);
   rpc ListShells(ListShellsRequest) returns (ListShellsResponse);
   rpc ListAllowedParent(ListAllowedParentRequest) returns (ListAllowedParentResponse);
   rpc ValidateWorkspacePaths(ValidateWorkspacePathsRequest) returns (ValidateWorkspacePathsResponse);
@@ -335,7 +336,7 @@ message BrowseEntry {
 message RunCommandRequest {
   repeated string workspace_paths = 1;
   string command = 2;
-  repeated string args = 3;
+  reserved 3;
   string cwd = 4;
   map<string, string> env = 5;
   int32 timeout_ms = 6;
@@ -349,6 +350,8 @@ message RunCommandRequest {
   bool eof = 14;
   bool stop = 15;
   string cursor = 16;
+  string launch_call_id = 17;
+  bool acknowledge = 18;
 }
 message ListShellsRequest {
   repeated string workspace_paths = 1;
@@ -376,6 +379,34 @@ message RunCommandResponse {
   bool running = 9;
   bool stdin_open = 10;
   string cursor = 11;
+  bool has_more = 12;
+  bool cursor_expired = 13;
+}
+message ListTerminalSessionsRequest {
+  repeated string workspace_paths = 1;
+  bool full_access = 2;
+}
+message ListTerminalSessionsResponse { repeated TerminalSession sessions = 1; }
+message TerminalSession {
+  string session_id = 1;
+  string launch_call_id = 2;
+  string command = 3;
+  string shell_executable_path = 4;
+  string cwd = 5;
+  string started_at = 6;
+  int64 duration_ms = 7;
+  int32 execution_limit_ms = 8;
+  int32 output_limit_bytes = 9;
+  int32 unread_bytes = 10;
+  string cursor = 11;
+  bool running = 12;
+  bool interactive = 13;
+  bool stdin_open = 14;
+  int32 exit_code = 15;
+  string signal = 16;
+  bool stdout_truncated = 17;
+  bool stderr_truncated = 18;
+  bool command_truncated = 19;
 }
 
 message ListAllowedParentRequest { string path = 1; }

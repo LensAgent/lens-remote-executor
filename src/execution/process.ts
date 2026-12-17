@@ -4,7 +4,7 @@ import type { Writable } from 'node:stream'
 export interface ProcessObserver {
   readonly interactive: boolean
   ready(stdin: Writable | null, stop: () => void): void
-  output(stream: 'stdout' | 'stderr', chunk: Buffer, truncated: boolean): void
+  output(stream: 'stdout' | 'stderr', chunk: Buffer): void
 }
 
 export interface ProcessResult {
@@ -54,9 +54,10 @@ export function runProcess(
     let termination: Promise<void> | undefined
     const closed = new Promise<void>((accept) => child.once('close', () => accept()))
     const collect = (stream: 'stdout' | 'stderr', chunk: Buffer): void => {
+      // Sessions own their unread data. Avoid creating another complete copy here.
+      if (observer) return observer.output(stream, chunk)
       const remaining = Math.max(0, outputLimitBytes - stdoutBytes - stderrBytes)
       const accepted = Math.min(remaining, chunk.byteLength)
-      observer?.output(stream, chunk.subarray(0, accepted), accepted < chunk.byteLength)
       if (stream === 'stdout') {
         if (accepted > 0) stdout.push(chunk.subarray(0, accepted))
         stdoutBytes += accepted

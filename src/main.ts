@@ -258,6 +258,11 @@ server.addService(loaded.lens.executor.v1.Executor.service, {
   glob: unary(async (request, signal) => runSearch(signal, match => search('glob', request, signal, match))),
   grep: unary(async (request, signal) => runSearch(signal, match => search('grep', request, signal, match))),
   runCommand: unary(command),
+  listTerminalSessions: unary(() => {
+    const grant = authorizationContext.getStore()?.grant
+    if (!grant?.agentId) throw new RequestError('Listing commands requires an Agent.')
+    return { sessions: commandSessions.list(grant).map(session => session.describe()) }
+  }),
   listShells: unary(async (request, signal) => {
     await files.validateRoots(strings(request.workspace_paths))
     return discoverShells(signal, configuredShells)
@@ -645,25 +650,24 @@ function ignoreStatus(statuses: ReadonlySet<IgnoreStatus>): string {
 
 async function command(request: ObjectValue, signal: AbortSignal, _client: string | undefined, rpc: UnaryCall): Promise<ObjectValue> {
   const grant = authorizationContext.getStore()?.grant
-  if (!grant) throw new RequestError('Command requires authorization.')
+  if (!grant?.agentId) throw new RequestError('Command requires an authorized Agent.')
   const id = optionalString(request.session_id) ?? randomUUID()
   if (request.control === true) return commandSessions.get(id, grant).control(request)
   const limits = commandLimits(request)
   const roots = (await files.validateRoots(strings(request.workspace_paths))).paths
   const fullAccess = request.full_access === true
   const cwd = await files.existing(roots, optionalString(request.cwd) ?? '.', fullAccess)
-  let executable = string(request.command)
-  let args = strings(request.args)
-  const shellExecutablePath = optionalString(request.shell_executable_path)
-  if (shellExecutablePath !== undefined) {
-    if (args.length !== 0) throw new RequestError('Shell scripts cannot be combined with separate command arguments.')
-    const selected = await shellInvocation(shellExecutablePath, executable, signal, configuredShells)
-    executable = selected.command
-    args = selected.args
-  }
+  const script = string(request.command)
+  const shellExecutablePath = string(request.shell_executable_path)
+  const { command: executable, args } = await shellInvocation(shellExecutablePath, script, signal, configuredShells)
   signal.throwIfAborted()
   assertAuthorization()
-  const session = new CommandSession(id, request.interactive === true, () => {
+  const session = new CommandSession(id, request.interactive === true, {
+    launch_call_id: (optionalString(request.launch_call_id) ?? '').slice(0, 256),
+    command: script.slice(0, 1024), command_truncated: script.length > 1024,
+    shell_executable_path: shellExecutablePath.slice(0, 4096), cwd: cwd.slice(0, 4096),
+    execution_limit_ms: limits.timeoutMs, output_limit_bytes: limits.outputLimitBytes
+  }, () => {
     if (signal.aborted) return
     const metadata = new grpc.Metadata()
     metadata.set('x-lens-session-id', id)

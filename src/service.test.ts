@@ -68,7 +68,7 @@ test('service pairs, grants a workspace search and drains through the Shutdown R
     await rpc('RevokeScope', { scope_id: 'fixture', scope_epoch: 1 })
     const grant = await rpc('InstallGrant', { scope_id: 'fixture', scope_epoch: 1, executor_boot_id: identity.executor_boot_id,
       core_boot_id: 'fixture-boot', run_id: 'run', workspace_id: 'workspace', workspace_paths: [workspace],
-      allowed_actions: ['Glob', 'ReadFile', 'Grep', 'ListShells', 'RunCommand'], ttl_ms: 20000 })
+      agent_id: 'agent', allowed_actions: ['Glob', 'ReadFile', 'Grep', 'ListShells', 'RunCommand', 'ListTerminalSessions'], ttl_ms: 20000 })
     metadata.set('x-lens-grant-id', String(grant.grant_id))
     const catalog = await rpc('ListShells', { workspace_id: 'workspace', workspace_paths: [workspace] })
     const selected = (catalog.shells as { kind: string; executable: string }[]).find(shell => shell.kind === 'custom')
@@ -77,9 +77,11 @@ test('service pairs, grants a workspace search and drains through the Shutdown R
     assert.equal(String(result.stdout).trim(), 'quoted script with spaces')
     const session = { workspace_paths: [workspace], session_id: 'echo' }
     const ready = Promise.withResolvers<grpc.Metadata>()
-    const running = rpc('RunCommand', { ...session, interactive: true, command: process.execPath,
-      args: ['-e', "process.stdin.on('data', b => process.stdout.write(b)).on('end', () => console.error('bye'))"] }, ready.resolve)
+    const running = rpc('RunCommand', { ...session, interactive: true, shell_executable_path: selected.executable,
+      command: "process.stdin.on('data', b => process.stdout.write(b)).on('end', () => console.error('bye'))" }, ready.resolve)
     assert.deepEqual((await ready.promise).get('x-lens-session-id'), ['echo'])
+    const listed = await rpc('ListTerminalSessions', { workspace_paths: [workspace] })
+    assert.ok((listed.sessions as Record<string, unknown>[]).some(entry => entry.session_id === 'echo' && entry.running))
     const io = (args: Record<string, unknown>) => rpc('RunCommand', { ...session, ...args, control: true })
     let snapshot = await io({ stdin: '中文' })
     for (let i = 0; !snapshot.stdout && i < 100; i++) { await delay(10); snapshot = await io({}) }
@@ -94,8 +96,8 @@ test('service pairs, grants a workspace search and drains through the Shutdown R
     assert.equal(completed.exit_code, 0)
     await assert.rejects(io({ stdin: 'late' }), /closed/)
     const stopReady = Promise.withResolvers<grpc.Metadata>()
-    const stopped = rpc('RunCommand', { ...session, session_id: 'stop', interactive: true, command: process.execPath,
-      args: ['-e', 'setInterval(()=>{}, 1000)'] }, stopReady.resolve)
+    const stopped = rpc('RunCommand', { ...session, session_id: 'stop', interactive: true, shell_executable_path: selected.executable,
+      command: 'setInterval(()=>{}, 1000)' }, stopReady.resolve)
     await stopReady.promise
     await io({ session_id: 'stop', stop: true })
     assert.equal((await stopped).signal, 'CANCELLED')
