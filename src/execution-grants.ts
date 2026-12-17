@@ -38,6 +38,7 @@ export class ExecutionGrants {
   readonly bootId = randomUUID()
   #policyGeneration = 0
   #grants = new Map<string, ExecutionGrant>()
+  readonly #processes = new Map<AbortController, ExecutionGrant>()
   #scopes = new Map<string, number>()
   constructor(readonly access: ExecutorAccess, readonly validateRoots: (principal: PairRecord, roots: readonly string[], fullAccess: boolean, actions: readonly string[]) => Promise<readonly string[]>) {}
 
@@ -87,24 +88,45 @@ export class ExecutionGrants {
     grant.timer.unref()
     return this.#response(grant)
   }
+
+  // The grant authorizes launch. Its transport lease can expire while the
+  // command runs, but explicit owner and scope revocation always reach it.
+  trackProcess(grant: ExecutionGrant, controller: AbortController): () => void {
+    this.assert(grant, 'RunCommand')
+    this.#processes.set(controller, grant)
+    return () => { this.#processes.delete(controller) }
+  }
+
+  #stopProcesses(matches: (grant: ExecutionGrant) => boolean): number {
+    let detached = 0
+    for (const [controller, grant] of this.#processes) {
+      if (controller.signal.aborted || !matches(grant)) continue
+      if (!this.#grants.has(grant.id)) detached++
+      controller.abort(new Error('Command authorization revoked.'))
+    }
+    return detached
+  }
+
   revoke(principal: PairRecord, scopeId: string, epoch: number): Value {
     required(scopeId); version(epoch)
     const key = `${principal.client_id}\n${scopeId}`, old = this.#scopes.get(key)
     if (old === undefined && this.#scopes.size >= 4096) throw serviceError('Authorization scope capacity reached.', grpc.status.RESOURCE_EXHAUSTED)
     if (old !== undefined && epoch < old) throw denied('SCOPE_VERSION_STALE')
     this.#scopes.set(key, epoch)
-    let cancelled = 0
+    let cancelled = this.#stopProcesses(grant => grant.owner === principal.client_id && grant.scopeId === scopeId && grant.scopeEpoch < epoch)
     for (const grant of this.#grants.values()) if (grant.owner === principal.client_id && grant.scopeId === scopeId && grant.scopeEpoch < epoch) {
       cancelled += grant.controllers.size; this.#remove(grant.id)
     }
     return { executor_boot_id: this.bootId, scope_epoch: epoch, cancelled_operations: cancelled }
   }
   revokeOwner(owner: string, forgetScopes = false): void {
+    this.#stopProcesses(grant => grant.owner === owner)
     for (const grant of this.#grants.values()) if (grant.owner === owner) this.#remove(grant.id)
     if (forgetScopes) for (const key of this.#scopes.keys()) if (key.startsWith(`${owner}\n`)) this.#scopes.delete(key)
   }
   policyChanged(): void {
     this.#policyGeneration++
+    this.#stopProcesses(() => true)
     for (const id of this.#grants.keys()) this.#remove(id)
   }
   get(principal: PairRecord, id: string, coreBootId?: string): ExecutionGrant {
@@ -132,7 +154,11 @@ export class ExecutionGrants {
     grant.controllers.add(controller)
     return { request: 'workspace_paths' in request ? { ...request, workspace_paths: grant.roots } : request, release: () => { grant.controllers.delete(controller) } }
   }
-  close(): void { for (const id of this.#grants.keys()) this.#remove(id); this.#scopes.clear() }
+  close(): void {
+    this.#stopProcesses(() => true)
+    for (const id of this.#grants.keys()) this.#remove(id)
+    this.#scopes.clear()
+  }
   #checkScope(owner: string, scope: string, epoch: number): void {
     if (this.#scopes.get(`${owner}\n${scope}`) !== epoch) throw denied('SCOPE_NOT_SYNCHRONIZED')
   }

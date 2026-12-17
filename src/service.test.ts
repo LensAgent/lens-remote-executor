@@ -49,6 +49,7 @@ test('service pairs, grants a workspace search and drains through the Shutdown R
         const request = client.makeUnaryRequest(method.path, method.requestSerialize, method.responseDeserialize, input, metadata,
           { deadline: Date.now() + 5000 }, (error, value) => error ? reject(error) : resolve(value as Record<string, unknown>))
         if (ready) request.once('metadata', ready)
+        if (input.session_id === 'disconnected' && !input.control) request.once('metadata', () => request.cancel())
       })
     }
     const identity = await rpc('Identity')
@@ -137,6 +138,22 @@ test('service pairs, grants a workspace search and drains through the Shutdown R
     assert.equal(bounded.count, 2)
     assert.equal(bounded.truncated, true)
     assert.deepEqual(bounded.truncation_reasons, ['output_bytes'])
+    // Losing the launch RPC and its short-lived grant leaves the process
+    // accessible to a new grant. Explicit scope revocation still reaches it.
+    const install = async (ttl_ms: number) => {
+      const lease = await rpc('InstallGrant', { scope_id: 'fixture', scope_epoch: 1, executor_boot_id: identity.executor_boot_id,
+        core_boot_id: 'fixture-boot', run_id: 'run', workspace_id: 'workspace', workspace_paths: [workspace], agent_id: 'agent',
+        allowed_actions: ['RunCommand', 'ListTerminalSessions'], ttl_ms })
+      metadata.set('x-lens-grant-id', String(lease.grant_id))
+    }
+    await install(1000)
+    await assert.rejects(rpc('RunCommand', { ...session, session_id: 'disconnected', interactive: true, shell_executable_path: selected.executable,
+      command: 'setInterval(()=>{}, 1000)', timeout_ms: 10000 }), { code: grpc.status.CANCELLED })
+    await delay(1100)
+    await install(5000)
+    assert.equal((await io({ session_id: 'disconnected' })).running, true)
+    const revoked = await rpc('RevokeScope', { scope_id: 'fixture', scope_epoch: 2 })
+    assert.equal(revoked.cancelled_operations, 1)
     assert.equal((await rpc('Shutdown')).status, 'stopping')
     assert.equal((await exited)[0], 0)
   } finally {

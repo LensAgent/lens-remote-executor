@@ -150,6 +150,7 @@ const maxMessageBytes = 16 * 1024 * 1024
 let stopping = false
 const commandSessions = new ResourceSessions<CommandSession>()
 const commandControllers = new Set<AbortController>()
+const activeProcesses = new Set<Promise<unknown>>()
 const server = new grpc.Server({
   'grpc.max_concurrent_streams': 128,
   'grpc.max_receive_message_length': maxMessageBytes,
@@ -329,10 +330,11 @@ function stopGracefully(): void {
   // The pair-file watcher holds no work open, but closing it keeps the shutdown tidy and symmetrical.
   void drainServer(server, commandControllers, () => {
     process.stderr.write('EXECUTOR_SHUTDOWN_TIMEOUT: command cancellation requested; waiting for remaining operations to finish.\n')
-  }).then(() => {
+  }).then(async () => {
     access.close()
     directoryPolicy?.close()
     grants.close()
+    await Promise.allSettled(activeProcesses)
     return maintenance.close()
   }).then(() => audit.close()).then(() => process.exit(0), () => process.exit(1))
 }
@@ -661,7 +663,7 @@ async function command(request: ObjectValue, signal: AbortSignal, _client: strin
   const shellExecutablePath = string(request.shell_executable_path)
   const { command: executable, args } = await shellInvocation(shellExecutablePath, script, signal, configuredShells)
   signal.throwIfAborted()
-  assertAuthorization()
+  requireAcceptingWork()
   const session = new CommandSession(id, request.interactive === true, {
     launch_call_id: (optionalString(request.launch_call_id) ?? '').slice(0, 256),
     command: script.slice(0, 1024), command_truncated: script.length > 1024,
@@ -673,16 +675,27 @@ async function command(request: ObjectValue, signal: AbortSignal, _client: strin
     metadata.set('x-lens-session-id', id)
     rpc.sendMetadata(metadata)
   })
-  commandSessions.add(id, grant, session)
+  const controller = new AbortController()
+  const release = grants.trackProcess(grant, controller)
+  commandControllers.add(controller)
+  let execution: ReturnType<typeof runProcess> | undefined
+  let registered = false
   let keep = false
   try {
-    const result = await runProcess(executable, args, cwd, limits.timeoutMs, limits.outputLimitBytes, signal, stringRecord(request.env), session)
+    commandSessions.add(id, grant, session)
+    registered = true
+    execution = runProcess(executable, args, cwd, limits.timeoutMs, limits.outputLimitBytes, controller.signal, stringRecord(request.env), session)
+    activeProcesses.add(execution)
+    const result = await execution
     if (result.startError !== null) throw new RequestError('Could not start the executable. Check its name and execute permission.', 'failed_precondition')
     session.finish(result)
-    keep = !signal.aborted
+    keep = !controller.signal.aborted
     return await session.control({})
   } finally {
-    commandSessions.finish(id, keep)
+    if (execution) activeProcesses.delete(execution)
+    commandControllers.delete(controller)
+    release()
+    if (registered) commandSessions.finish(id, keep)
   }
 }
 
