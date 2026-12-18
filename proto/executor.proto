@@ -424,7 +424,11 @@ message RunCommandResponse {
   bool has_more = 19;
   repeated TerminalEvent events = 20;
   string launch_call_id = 21;
+  // Only a final read after exit includes the exact acknowledged ranges.
+  // unread_offset selects the live tail and must not imply acknowledgement.
+  repeated TerminalRange read_ranges = 22;
 }
+message TerminalRange { uint64 start = 1; uint64 end = 2; }
 message ListTerminalsRequest {
   repeated string workspace_paths = 1;
   bool full_access = 2;

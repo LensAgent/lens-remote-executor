@@ -50,7 +50,7 @@ export class TerminalLog {
   count = 0
   size = 0
 
-  constructor(columns: number, rows: number) {
+  constructor(columns: number, rows: number, readonly windowBytes: number) {
     try { this.#index = spool() }
     catch (error) { closeSync(this.#data); throw error }
     try { this.resize(columns, rows) }
@@ -62,7 +62,23 @@ export class TerminalLog {
     closeSync(this.#index)
   }
 
-  get unreadOffset(): number { return this.#read[0]?.start === 0 ? this.#read[0].end : 0 }
+  // Only materialize the live tail on demand. Advancing its lower bound must
+  // never acknowledge a byte: the evicted prefix remains addressable on disk.
+  get unreadOffset(): number {
+    const start = Math.max(0, this.size - this.windowBytes)
+    for (const range of this.#read) {
+      if (range.start > start) break
+      if (range.end > start) return range.end
+    }
+    return start
+  }
+
+  get overLimit(): boolean {
+    const consumed = this.#read[0]?.start === 0 ? this.#read[0].end : 0
+    return this.size - consumed > this.windowBytes
+  }
+
+  get readRanges() { return this.#read.slice() }
   get unreadBytes(): number { return this.size - this.#acknowledged }
 
   acknowledge(start: number, end: number): void {

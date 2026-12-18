@@ -56,7 +56,7 @@ export class Terminal {
     this.tty = request.tty === true
     this.interactive = this.tty || request.stdin_open === true
     this.#size = dimensions(request, true)
-    this.#log = new TerminalLog(this.#size.columns, this.#size.rows)
+    this.#log = new TerminalLog(this.#size.columns, this.#size.rows, details.output_limit_bytes)
   }
 
   async run(executable: string, args: readonly string[], cwd: string, env: Record<string, string>, signal: AbortSignal): Promise<void> {
@@ -156,7 +156,7 @@ export class Terminal {
     return { terminal_id: this.id, launch_call_id: this.details.launch_call_id, state: this.#state, running: !result,
       tty: this.tty, stdin_open: !!this.#pty || this.#pipe?.writable === true, ...this.#size,
       revision: this.#revision, total_bytes: this.#log.size, unread_bytes: this.#log.unreadBytes,
-      unread_offset: this.#log.unreadOffset, over_limit: this.#log.unreadBytes > this.details.output_limit_bytes,
+      unread_offset: this.#log.unreadOffset, over_limit: this.#log.overLimit,
       duration_ms: Math.round(result?.durationMs ?? (performance.now() - this.#started)),
       exit_code: result?.exitCode ?? -1, signal: this.#failed ? 'SPOOL_FAILED'
         : result?.timedOut ? 'TIMEOUT' : result?.cancelled ? 'CANCELLED' : result?.signal ?? '' }
@@ -176,7 +176,8 @@ export class Terminal {
         signal.throwIfAborted()
       }
       if (this.#closed) throw new RequestError('Terminal unavailable.', 'failed_precondition')
-      return { ...this.status(), ...this.#log.page(offset, index) }
+      const page = this.#log.page(offset, index)
+      return { ...this.status(), ...page, ...(this.#result && !page.has_more ? { read_ranges: this.#log.readRanges } : {}) }
     }
     if (request.action === 'ack') {
       this.#log.acknowledge(Number(request.offset ?? 0), Number(request.end_offset))
