@@ -49,7 +49,7 @@ test('service pairs, grants a workspace search and drains through the Shutdown R
         const request = client.makeUnaryRequest(method.path, method.requestSerialize, method.responseDeserialize, input, metadata,
           { deadline: Date.now() + 5000 }, (error, value) => error ? reject(error) : resolve(value as Record<string, unknown>))
         if (ready) request.once('metadata', ready)
-        if (input.session_id === 'disconnected' && !input.control) request.once('metadata', () => request.cancel())
+        if (input.terminal_id === 'd'.repeat(22) && input.action === 'start') request.once('metadata', () => request.cancel())
       })
     }
     const identity = await rpc('Identity')
@@ -69,39 +69,57 @@ test('service pairs, grants a workspace search and drains through the Shutdown R
     await rpc('RevokeScope', { scope_id: 'fixture', scope_epoch: 1 })
     const grant = await rpc('InstallGrant', { scope_id: 'fixture', scope_epoch: 1, executor_boot_id: identity.executor_boot_id,
       core_boot_id: 'fixture-boot', run_id: 'run', workspace_id: 'workspace', workspace_paths: [workspace],
-      agent_id: 'agent', allowed_actions: ['Glob', 'ReadFile', 'Grep', 'ListShells', 'RunCommand', 'ListTerminalSessions'], ttl_ms: 20000 })
+      agent_id: 'agent', allowed_actions: ['Glob', 'ReadFile', 'Grep', 'ListShells', 'RunCommand', 'ListTerminals'], ttl_ms: 20000 })
     metadata.set('x-lens-grant-id', String(grant.grant_id))
     const catalog = await rpc('ListShells', { workspace_id: 'workspace', workspace_paths: [workspace] })
     const selected = (catalog.shells as { kind: string; executable: string }[]).find(shell => shell.kind === 'custom')
     assert.ok(selected)
-    const result = await rpc('RunCommand', { workspace_paths: [workspace], cwd: '.', command: 'console.log("quoted script with spaces")', shell_executable_path: selected.executable })
-    assert.equal(String(result.stdout).trim(), 'quoted script with spaces')
-    const session = { workspace_paths: [workspace], session_id: 'echo' }
+    const terminal = { workspace_paths: [workspace], terminal_id: 'e'.repeat(22) }
+    const start = { ...terminal, action: 'start', launch_call_id: 'launch', shell_executable_path: selected.executable }
+    const io = (args: Record<string, unknown>) => rpc('RunCommand', { ...terminal, action: 'read', ...args })
+    const output = (result: Record<string, unknown>, source: string) => Buffer.concat(
+      (result.events as { source: string; data: Buffer }[]).filter(event => event.source === source).map(event => event.data)).toString()
+    async function waitExit(terminal_id: string) {
+      let page = await io({ terminal_id })
+      while (page.running) {
+        await io({ terminal_id, revision: page.revision, offset: page.next_offset, event_index: page.next_event_index, wait_ms: 1000 })
+        page = await io({ terminal_id })
+      }
+      return page
+    }
+    await rpc('RunCommand', { ...start, terminal_id: 'x'.repeat(22), cwd: '.', command: 'console.log("quoted script with spaces")' })
+    const result = await waitExit('x'.repeat(22))
+    assert.equal(output(result, 'stdout').trim(), 'quoted script with spaces')
     const ready = Promise.withResolvers<grpc.Metadata>()
-    const running = rpc('RunCommand', { ...session, interactive: true, shell_executable_path: selected.executable,
+    await rpc('RunCommand', { ...start, stdin_open: true, output_limit_bytes: 3,
       command: "process.stdin.on('data', b => process.stdout.write(b)).on('end', () => console.error('bye'))" }, ready.resolve)
-    assert.deepEqual((await ready.promise).get('x-lens-session-id'), ['echo'])
-    const listed = await rpc('ListTerminalSessions', { workspace_paths: [workspace] })
-    assert.ok((listed.sessions as Record<string, unknown>[]).some(entry => entry.session_id === 'echo' && entry.running))
-    const io = (args: Record<string, unknown>) => rpc('RunCommand', { ...session, ...args, control: true })
-    let snapshot = await io({ stdin: '中文' })
-    for (let i = 0; !snapshot.stdout && i < 100; i++) { await delay(10); snapshot = await io({}) }
-    assert.equal(snapshot.stdout, '中文')
+    assert.deepEqual((await ready.promise).get('x-lens-terminal-id'), [terminal.terminal_id])
+    const listed = await rpc('ListTerminals', { workspace_paths: [workspace] })
+    assert.ok((listed.terminals as Record<string, unknown>[]).some(entry => entry.terminal_id === terminal.terminal_id && entry.running))
+    await io({ action: 'input', input: '中文' })
+    let snapshot = await io({})
+    for (let i = 0; !snapshot.total_bytes && i < 100; i++) { await delay(10); snapshot = await io({}) }
+    assert.equal(output(snapshot, 'stdout'), '中文')
     assert.equal(snapshot.running, true)
-    await io({ stdin: '!', eof: true })
-    const completed = await running
-    const delta = await io({ cursor: snapshot.cursor })
-    assert.equal(delta.stdout, '!')
-    assert.equal(String(delta.stderr).trim(), 'bye')
-    assert.equal(completed.stdout, '中文!')
+    assert.equal(snapshot.over_limit, true)
+    assert.equal((await io({ action: 'ack', offset: 3, end_offset: 6 })).unread_bytes, 3)
+    await io({ action: 'input', input: '!' })
+    await io({ action: 'eof' })
+    const completed = await waitExit(terminal.terminal_id)
+    const delta = await io({ offset: snapshot.next_offset, event_index: snapshot.next_event_index })
+    assert.equal(output(delta, 'stdout'), '!')
+    assert.equal(output(delta, 'stderr').trim(), 'bye')
+    assert.equal(output(completed, 'stdout'), '中文!')
     assert.equal(completed.exit_code, 0)
-    await assert.rejects(io({ stdin: 'late' }), /closed/)
-    const stopReady = Promise.withResolvers<grpc.Metadata>()
-    const stopped = rpc('RunCommand', { ...session, session_id: 'stop', interactive: true, shell_executable_path: selected.executable,
-      command: 'setInterval(()=>{}, 1000)' }, stopReady.resolve)
-    await stopReady.promise
-    await io({ session_id: 'stop', stop: true })
-    assert.equal((await stopped).signal, 'CANCELLED')
+    await assert.rejects(io({ action: 'input', input: 'late' }), /closed/)
+    await io({ action: 'release', end_offset: completed.total_bytes })
+    assert.equal(output(await io({}), 'stdout'), '中文!')
+    const afterRelease = await rpc('ListTerminals', { workspace_paths: [workspace] })
+    assert.ok(!(afterRelease.terminals as Record<string, unknown>[]).some(entry => entry.terminal_id === terminal.terminal_id))
+    const stop = 's'.repeat(22)
+    await rpc('RunCommand', { ...start, terminal_id: stop, command: 'setInterval(()=>{}, 1000)' })
+    await io({ terminal_id: stop, action: 'kill' })
+    assert.equal((await waitExit(stop)).signal, 'CANCELLED')
     const results = await rpc('Grep', { path: '.', workspace_paths: [workspace], pattern: 'found', literal: true })
     assert.equal(results.count, 1)
     assert.equal((results.matches as { text: string }[])[0]?.text, 'found in workspace')
@@ -143,15 +161,15 @@ test('service pairs, grants a workspace search and drains through the Shutdown R
     const install = async (ttl_ms: number) => {
       const lease = await rpc('InstallGrant', { scope_id: 'fixture', scope_epoch: 1, executor_boot_id: identity.executor_boot_id,
         core_boot_id: 'fixture-boot', run_id: 'run', workspace_id: 'workspace', workspace_paths: [workspace], agent_id: 'agent',
-        allowed_actions: ['RunCommand', 'ListTerminalSessions'], ttl_ms })
+        allowed_actions: ['RunCommand', 'ListTerminals'], ttl_ms })
       metadata.set('x-lens-grant-id', String(lease.grant_id))
     }
     await install(1000)
-    await assert.rejects(rpc('RunCommand', { ...session, session_id: 'disconnected', interactive: true, shell_executable_path: selected.executable,
+    await assert.rejects(rpc('RunCommand', { ...start, terminal_id: 'd'.repeat(22), stdin_open: true,
       command: 'setInterval(()=>{}, 1000)', timeout_ms: 10000 }), { code: grpc.status.CANCELLED })
     await delay(1100)
     await install(5000)
-    assert.equal((await io({ session_id: 'disconnected' })).running, true)
+    assert.equal((await io({ terminal_id: 'd'.repeat(22) })).running, true)
     const revoked = await rpc('RevokeScope', { scope_id: 'fixture', scope_epoch: 2 })
     assert.equal(revoked.cancelled_operations, 1)
     assert.equal((await rpc('Shutdown')).status, 'stopping')

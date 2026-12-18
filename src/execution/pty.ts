@@ -1,0 +1,95 @@
+import { constants } from 'node:os'
+import xterm from '@xterm/headless'
+import { spawn } from 'node-pty'
+import { RequestError } from '../request-error.js'
+import { processEnvironment, taskkill } from './process.js'
+import { terminalInput, terminalMouse } from './terminal-input.js'
+
+export interface Exit {
+  exitCode: number
+  signal: string | null
+  timedOut: boolean
+  cancelled: boolean
+  durationMs: number
+  startError: string | null
+}
+
+// Parse the same bytes as Core, with no scrollback. Only the live backend may
+// answer terminal queries or translate input using the application's modes.
+export function startPty(executable: string, args: readonly string[], cwd: string,
+  env: Record<string, string>, columns: number, rows: number, timeout: number, signal: AbortSignal,
+  onOutput: (chunk: Buffer) => void, onPrompt: (ready: boolean) => void) {
+  signal.throwIfAborted()
+  const started = performance.now()
+  const child = spawn(executable, [...args], {
+    name: 'xterm-256color', cwd, cols: columns, rows, encoding: null,
+    env: { ...processEnvironment(env), TERM: 'xterm-256color', COLORTERM: 'truecolor' }
+  })
+  const screen = new xterm.Terminal({ cols: columns, rows, scrollback: 0, allowProposedApi: true })
+  let sgr = false, cancelled = false, timedOut = false, closed = false
+  const completion = Promise.withResolvers<Exit>()
+  for (const final of ['h', 'l']) {
+    screen.parser.registerCsiHandler({ prefix: '?', final }, params => {
+      if (params.includes(1006)) sgr = final === 'h'
+      return false
+    })
+  }
+  for (const osc of [133, 633]) screen.parser.registerOscHandler(osc, payload => {
+    if (/^[AB](?:;|$)/u.test(payload)) onPrompt(true)
+    if (/^C(?:;|$)/u.test(payload)) onPrompt(false)
+    return false
+  })
+  screen.onData(data => { if (!closed) child.write(data) })
+  child.onData(data => {
+    const chunk = Buffer.from(data)
+    onOutput(chunk)
+    // Backpressure keeps the terminal parser's asynchronous write queue bounded.
+    child.pause()
+    screen.write(chunk, () => { if (!closed) child.resume() })
+  })
+  function stop() {
+    if (closed || cancelled || timedOut) return
+    if (process.platform === 'win32') {
+      void taskkill(child.pid)
+    } else {
+      try { process.kill(-child.pid, 'SIGKILL') } catch { child.kill('SIGKILL') }
+    }
+  }
+  function cancel() { stop(); cancelled = true }
+  signal.addEventListener('abort', cancel, { once: true })
+  const timer = setTimeout(() => { stop(); timedOut = true }, timeout)
+  child.onExit(result => {
+    closed = true
+    // node-pty 1.1 leaves the Windows drain worker alive on natural exit.
+    // Calling kill() here would also send task termination to a recycled PID.
+    if (process.platform === 'win32') {
+      const { _agent } = child as unknown as { _agent: { _conoutSocketWorker: { dispose(): void }; inSocket: { destroy(): void } } }
+      _agent._conoutSocketWorker.dispose()
+      _agent.inSocket.destroy()
+    }
+    clearTimeout(timer)
+    signal.removeEventListener('abort', cancel)
+    screen.dispose()
+    const name = result.signal ? Object.entries(constants.signals).find(([, code]) => code === result.signal)?.[0] : undefined
+    completion.resolve({ exitCode: result.exitCode, signal: name ?? null, durationMs: performance.now() - started,
+      cancelled, timedOut, startError: null })
+  })
+  return {
+    pid: child.pid, completed: completion.promise, cancel,
+    resize(width: number, height: number) {
+      child.resize(width, height)
+      screen.resize(width, height)
+    },
+    interact(request: Readonly<Record<string, unknown>>) {
+      switch (request.action) {
+        case 'eof': child.write(process.platform === 'win32' ? '\x1a\r' : '\x04'); break
+        case 'interrupt': child.write('\x03'); break
+        case 'mouse':
+          if (screen.modes.mouseTrackingMode === 'none') throw new RequestError('Mouse tracking is not active.', 'failed_precondition')
+          child.write(terminalMouse(request.mouse, screen.cols, screen.rows, sgr))
+          break
+        default: child.write(terminalInput(request, screen.modes.applicationCursorKeysMode, screen.modes.bracketedPasteMode))
+      }
+    }
+  }
+}

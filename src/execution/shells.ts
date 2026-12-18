@@ -77,13 +77,13 @@ export async function discoverShells(signal: AbortSignal, configured: readonly C
   return { shells, truncated: directories.length > 256 }
 }
 
-export async function shellInvocation(shellExecutablePath: string, script: string, signal: AbortSignal, configured: readonly ConfiguredShell[] = []): Promise<{ readonly command: string; readonly args: readonly string[] }> {
+export async function shellInvocation(shellExecutablePath: string, script: string, signal: AbortSignal, configured: readonly ConfiguredShell[] = [], interactive = false): Promise<{ readonly command: string; readonly args: readonly string[] }> {
   const custom = configured.find(shell => shell.executable === shellExecutablePath)
   if (custom) return { command: custom.executable, args: [...custom.scriptArgs, script] }
   const selected = (await discoverShells(signal, configured)).shells.find(shell => shell.executable === shellExecutablePath)
   if (selected === undefined) throw new RequestError('The selected Shell is no longer available.', 'not_found')
   const flags = selected.kind === 'powershell' || selected.kind === 'windows-powershell'
-    ? ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command']
+    ? ['-NoLogo', '-NoProfile', ...(interactive ? [] : ['-NonInteractive']), '-Command']
     : selected.kind === 'bash' ? ['--noprofile', '--norc', '-c'] : ['-c']
   return { command: selected.executable, args: [...flags, script] }
 }

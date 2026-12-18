@@ -3,7 +3,7 @@ import type { Writable } from 'node:stream'
 
 export interface ProcessObserver {
   readonly interactive: boolean
-  ready(stdin: Writable | null, stop: () => void): void
+  ready(stdin: Writable | null, stop: () => void, pid: number): void
   output(stream: 'stdout' | 'stderr', chunk: Buffer): void
 }
 
@@ -54,7 +54,7 @@ export function runProcess(
     let termination: Promise<void> | undefined
     const closed = new Promise<void>((accept) => child.once('close', () => accept()))
     const collect = (stream: 'stdout' | 'stderr', chunk: Buffer): void => {
-      // Sessions own their unread data. Avoid creating another complete copy here.
+      // Terminals own their unread data. Avoid creating another complete copy here.
       if (observer) return observer.output(stream, chunk)
       const remaining = Math.max(0, outputLimitBytes - stdoutBytes - stderrBytes)
       const accepted = Math.min(remaining, chunk.byteLength)
@@ -78,7 +78,7 @@ export function runProcess(
     }
     // Writes report errors through their callbacks. A child may also close its input independently.
     child.stdin?.on('error', () => child.stdin?.destroy())
-    child.once('spawn', () => observer?.ready(child.stdin, onAbort))
+    child.once('spawn', () => observer?.ready(child.stdin, onAbort, child.pid ?? 0))
     signal?.addEventListener('abort', onAbort, { once: true })
     if (signal?.aborted === true) onAbort()
     const timeout = setTimeout(() => {
@@ -157,7 +157,7 @@ async function terminateTree(child: ChildProcess, closed: Promise<void>): Promis
   await closed
 }
 
-function taskkill(pid: number): Promise<void> {
+export function taskkill(pid: number): Promise<void> {
   return new Promise((accept) => {
     const killer = spawn('taskkill.exe', ['/pid', String(pid), '/T', '/F'], { env: processEnvironment(), windowsHide: true, shell: false, stdio: 'ignore' })
     killer.once('error', () => accept())

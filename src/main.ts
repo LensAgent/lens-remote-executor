@@ -30,7 +30,7 @@ import { runSearch, type Match } from './search-worker.js'
 import { RequestError } from './request-error.js'
 import { FileHistory, type ReplyValue } from './history.js'
 import { runProcess, processEnvironment } from './execution/process.js'
-import { CommandSession, ResourceSessions } from './execution/sessions.js'
+import { TerminalManager } from './execution/terminal.js'
 import { commandLimits } from './execution/limits.js'
 import { discoverShells, loadShellConfig, shellInvocation } from './execution/shells.js'
 import { drainServer } from './shutdown.js'
@@ -135,8 +135,15 @@ const grants = new ExecutionGrants(access, async (principal, roots, fullAccess, 
   if (directoryPolicy) for (const action of actions) for (const root of canonical) scopedFiles(principal, action, { full_access: fullAccess }).checkPermissions(root)
   return canonical
 })
-access.onRevoked = (clientId, forgetScopes) => grants.revokeOwner(clientId, forgetScopes)
-if (directoryPolicy) directoryPolicy.onChanged = () => grants.policyChanged()
+const terminals = new TerminalManager()
+access.onRevoked = (clientId, forgetScopes) => {
+  grants.revokeOwner(clientId, forgetScopes)
+  terminals.clear(clientId)
+}
+if (directoryPolicy) directoryPolicy.onChanged = () => {
+  grants.policyChanged()
+  terminals.clear()
+}
 const auditDirectory = resolve(process.env.EXECUTOR_AUDIT_DIR ?? 'audit')
 const audit = await AuditLog.create(auditDirectory, maintenance)
 const evidence = new EvidenceStore(resolve(process.env.EXECUTOR_EVIDENCE_DIR ?? 'evidence'), maintenance)
@@ -149,7 +156,6 @@ if (!loopback(host) && process.env.EXECUTOR_TLS_ENABLED !== 'true') throw new Er
 // in step with the same constant in lens-core's src/adapters/executor.ts.
 const maxMessageBytes = 16 * 1024 * 1024
 let stopping = false
-const commandSessions = new ResourceSessions<CommandSession>()
 const commandControllers = new Set<AbortController>()
 const activeProcesses = new Set<Promise<unknown>>()
 const server = new grpc.Server({
@@ -166,7 +172,13 @@ server.addService(loaded.lens.executor.v1.Executor.service, {
     return grants.install(access.authenticate(call.metadata), call.request)
   }),
   renewGrant: control(call => grants.renew(access.authenticate(call.metadata), call.request, metadataText(call.metadata, 'x-lens-core-boot-id'))),
-  revokeScope: control(call => grants.revoke(access.authenticate(call.metadata), string(call.request.scope_id), Number(call.request.scope_epoch))),
+  revokeScope: control(call => {
+    const principal = access.authenticate(call.metadata)
+    const id = string(call.request.scope_id), epoch = Number(call.request.scope_epoch)
+    const result = grants.revoke(principal, id, epoch)
+    terminals.clear(principal.client_id, id, epoch)
+    return result
+  }),
   queryTaskAudit: unary(async (request, _signal, clientId) => {
     if (clientId === undefined) throw serviceError('Audit queries require an authenticated Core.', grpc.status.PERMISSION_DENIED)
     try {
@@ -262,10 +274,10 @@ server.addService(loaded.lens.executor.v1.Executor.service, {
   glob: unary(async (request, signal) => runSearch(signal, match => search('glob', request, signal, match))),
   grep: unary(async (request, signal) => runSearch(signal, match => search('grep', request, signal, match))),
   runCommand: unary(command),
-  listTerminalSessions: unary(() => {
+  listTerminals: unary(() => {
     const grant = authorizationContext.getStore()?.grant
     if (!grant?.agentId) throw new RequestError('Listing commands requires an Agent.')
-    return { sessions: commandSessions.list(grant).map(session => session.describe()) }
+    return { terminals: terminals.list(grant) }
   }),
   listShells: unary(async (request, signal) => {
     await files.validateRoots(strings(request.workspace_paths))
@@ -338,7 +350,7 @@ function stopGracefully(): void {
     directoryPolicy?.close()
     grants.close()
     await Promise.allSettled(activeProcesses)
-    commandSessions.clear()
+    terminals.clear()
     return maintenance.close()
   }).then(() => audit.close()).then(() => process.exit(0), () => process.exit(1))
 }
@@ -657,50 +669,44 @@ function ignoreStatus(statuses: ReadonlySet<IgnoreStatus>): string {
 async function command(request: ObjectValue, signal: AbortSignal, _client: string | undefined, rpc: UnaryCall): Promise<ObjectValue> {
   const grant = authorizationContext.getStore()?.grant
   if (!grant?.agentId) throw new RequestError('Command requires an authorized Agent.')
-  const id = optionalString(request.session_id) ?? randomUUID()
-  if (request.control === true) return commandSessions.get(id, grant).control(request)
+  const id = string(request.terminal_id)
+  if (request.action !== 'start') return terminals.control(id, grant, request, signal)
   const limits = commandLimits(request)
   const roots = (await files.validateRoots(strings(request.workspace_paths))).paths
   const fullAccess = request.full_access === true
   const cwd = await files.existing(roots, optionalString(request.cwd) ?? '.', fullAccess)
   const script = string(request.command)
   const shellExecutablePath = string(request.shell_executable_path)
-  const { command: executable, args } = await shellInvocation(shellExecutablePath, script, signal, configuredShells)
+  const { command: executable, args } = await shellInvocation(shellExecutablePath, script, signal, configuredShells, request.tty === true || request.stdin_open === true)
   signal.throwIfAborted()
   requireAcceptingWork()
-  const session = new CommandSession(id, request.interactive === true, {
-    launch_call_id: (optionalString(request.launch_call_id) ?? '').slice(0, 256),
+  assertAuthorization()
+  const environment = stringRecord(request.env)
+  const terminal = terminals.create(id, grant, {
+    launch_call_id: string(request.launch_call_id).slice(0, 256),
     command: script.slice(0, 1024), command_truncated: script.length > 1024,
     shell_executable_path: shellExecutablePath.slice(0, 4096), cwd: cwd.slice(0, 4096),
     execution_limit_ms: limits.timeoutMs, output_limit_bytes: limits.outputLimitBytes
-  }, () => {
-    if (signal.aborted) return
-    const metadata = new grpc.Metadata()
-    metadata.set('x-lens-session-id', id)
-    rpc.sendMetadata(metadata)
-  })
+  }, request)
   const controller = new AbortController()
   const release = grants.trackProcess(grant, controller)
   commandControllers.add(controller)
-  let execution: ReturnType<typeof runProcess> | undefined
-  let registered = false
-  let keep = false
-  try {
-    commandSessions.add(id, grant, session)
-    registered = true
-    execution = runProcess(executable, args, cwd, limits.timeoutMs, limits.outputLimitBytes, controller.signal, stringRecord(request.env), session)
-    activeProcesses.add(execution)
-    const result = await execution
-    if (result.startError !== null) throw new RequestError('Could not start the executable. Check its name and execute permission.', 'failed_precondition')
-    session.finish(result)
-    keep = !controller.signal.aborted
-    return await session.control({ transcript: true })
-  } finally {
-    if (execution) activeProcesses.delete(execution)
+  // Process ownership survives cancellation of its launch RPC.
+  const execution = terminal.run(executable, args, cwd, environment, controller.signal).finally(() => {
+    activeProcesses.delete(execution)
     commandControllers.delete(controller)
     release()
-    if (registered) commandSessions.finish(id, keep)
+    if (controller.signal.aborted) terminal.close()
+    terminals.forgetClosed(terminal)
+  })
+  activeProcesses.add(execution)
+  const response = await terminal.started()
+  if (!signal.aborted) {
+    const metadata = new grpc.Metadata()
+    metadata.set('x-lens-terminal-id', id)
+    rpc.sendMetadata(metadata)
   }
+  return response
 }
 
 async function openFileManager(path: string, signal: AbortSignal): Promise<void> {

@@ -17,7 +17,7 @@
   "lens": {
     "component": "lens-executor",
     "protocols": {
-      "core-executor-rpc": 25
+      "core-executor-rpc": 26
     }
   },
   "files": [
@@ -44,7 +44,9 @@
   "dependencies": {
     "@grpc/grpc-js": "1.14.4",
     "@grpc/proto-loader": "0.8.1",
-    "ignore": "7.0.6"
+    "@xterm/headless": "6.0.0",
+    "ignore": "7.0.6",
+    "node-pty": "1.1.0"
   },
   "devDependencies": {
     "@eslint/js": "9.39.2",
