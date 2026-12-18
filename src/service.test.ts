@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
@@ -42,6 +43,9 @@ test('service pairs, grants a workspace search and drains through the Shutdown R
     metadata.set('x-lens-client-mac', '02:00:00:00:00:01')
     metadata.set('x-lens-hardware-id', 'integration-fixture')
     metadata.set('x-lens-core-boot-id', 'fixture-boot')
+    const terminalId = () => `terminal_${randomUUID()}`
+    const disconnected = terminalId()
+    const quoted = terminalId()
     const rpc = (name: string, input: Record<string, unknown> = {}, ready?: (metadata: grpc.Metadata) => void) => {
       const method = definition[name]
       assert.ok(method)
@@ -49,7 +53,7 @@ test('service pairs, grants a workspace search and drains through the Shutdown R
         const request = client.makeUnaryRequest(method.path, method.requestSerialize, method.responseDeserialize, input, metadata,
           { deadline: Date.now() + 5000 }, (error, value) => error ? reject(error) : resolve(value as Record<string, unknown>))
         if (ready) request.once('metadata', ready)
-        if (input.terminal_id === 'd'.repeat(22) && input.action === 'start') request.once('metadata', () => request.cancel())
+        if (input.terminal_id === disconnected && input.action === 'start') request.once('metadata', () => request.cancel())
       })
     }
     const identity = await rpc('Identity')
@@ -74,7 +78,7 @@ test('service pairs, grants a workspace search and drains through the Shutdown R
     const catalog = await rpc('ListShells', { workspace_id: 'workspace', workspace_paths: [workspace] })
     const selected = (catalog.shells as { kind: string; executable: string }[]).find(shell => shell.kind === 'custom')
     assert.ok(selected)
-    const terminal = { workspace_paths: [workspace], terminal_id: 'e'.repeat(22) }
+    const terminal = { workspace_paths: [workspace], terminal_id: terminalId() }
     const start = { ...terminal, action: 'start', launch_call_id: 'launch', shell_executable_path: selected.executable }
     const io = (args: Record<string, unknown>) => rpc('RunCommand', { ...terminal, action: 'read', ...args })
     const output = (result: Record<string, unknown>, source: string) => Buffer.concat(
@@ -87,8 +91,8 @@ test('service pairs, grants a workspace search and drains through the Shutdown R
       }
       return page
     }
-    await rpc('RunCommand', { ...start, terminal_id: 'x'.repeat(22), cwd: '.', command: 'console.log("quoted script with spaces")' })
-    const result = await waitExit('x'.repeat(22))
+    await rpc('RunCommand', { ...start, terminal_id: quoted, cwd: '.', command: 'console.log("quoted script with spaces")' })
+    const result = await waitExit(quoted)
     assert.equal(output(result, 'stdout').trim(), 'quoted script with spaces')
     const ready = Promise.withResolvers<grpc.Metadata>()
     await rpc('RunCommand', { ...start, stdin_open: true, output_limit_bytes: 3,
@@ -127,7 +131,7 @@ test('service pairs, grants a workspace search and drains through the Shutdown R
     assert.equal(output(await io({}), 'stdout'), '中文!')
     const afterRelease = await rpc('ListTerminals', { workspace_paths: [workspace] })
     assert.ok(!(afterRelease.terminals as Record<string, unknown>[]).some(entry => entry.terminal_id === terminal.terminal_id))
-    const stop = 's'.repeat(22)
+    const stop = terminalId()
     await rpc('RunCommand', { ...start, terminal_id: stop, command: 'setInterval(()=>{}, 1000)' })
     await io({ terminal_id: stop, action: 'kill' })
     assert.equal((await waitExit(stop)).signal, 'CANCELLED')
@@ -176,11 +180,11 @@ test('service pairs, grants a workspace search and drains through the Shutdown R
       metadata.set('x-lens-grant-id', String(lease.grant_id))
     }
     await install(1000)
-    await assert.rejects(rpc('RunCommand', { ...start, terminal_id: 'd'.repeat(22), stdin_open: true,
+    await assert.rejects(rpc('RunCommand', { ...start, terminal_id: disconnected, stdin_open: true,
       command: 'setInterval(()=>{}, 1000)', timeout_ms: 10000 }), { code: grpc.status.CANCELLED })
     await delay(1100)
     await install(5000)
-    assert.equal((await io({ terminal_id: 'd'.repeat(22) })).running, true)
+    assert.equal((await io({ terminal_id: disconnected })).running, true)
     const revoked = await rpc('RevokeScope', { scope_id: 'fixture', scope_epoch: 2 })
     assert.equal(revoked.cancelled_operations, 1)
     assert.equal((await rpc('Shutdown')).status, 'stopping')

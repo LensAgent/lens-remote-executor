@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-11-19T23:42:27Z",
-  "updated_at": "2026-12-18T04:14:05Z",
+  "updated_at": "2026-12-18T05:04:05Z",
   "files": {
     ".gitattributes": {
       "role": "index",
@@ -53,9 +53,9 @@
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "5c189c7000af693670ddee32413bb29958e8297f00ffe395eb3cd50e3d5da501",
-      "size": 15817,
-      "normalized_sha256": "5c189c7000af693670ddee32413bb29958e8297f00ffe395eb3cd50e3d5da501"
+      "sha256": "98bca564de1b63336ed3e2f19db03e6d1b4e9e29874f8698ca55fc0f68551e06",
+      "size": 15741,
+      "normalized_sha256": "98bca564de1b63336ed3e2f19db03e6d1b4e9e29874f8698ca55fc0f68551e06"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -89,9 +89,9 @@
     },
     "package.json": {
       "role": "index",
-      "sha256": "01bcb406ffec65e97227b0eede8e4043a1c2aaebc55eb7fa788464c9bfd9a66e",
+      "sha256": "89d487fc9e812aba21396d4501d0863b2e03a57518738504a2712dde84d44a18",
       "size": 1552,
-      "normalized_sha256": "01bcb406ffec65e97227b0eede8e4043a1c2aaebc55eb7fa788464c9bfd9a66e"
+      "normalized_sha256": "89d487fc9e812aba21396d4501d0863b2e03a57518738504a2712dde84d44a18"
     },
     "pnpm-lock.yaml": {
       "role": "observe",
@@ -245,9 +245,9 @@
     },
     "src/execution/terminal.ts": {
       "role": "index",
-      "sha256": "e3701183935294a44c9468f095d3c5f0f083e24aea79b2ddddb32a92b45943c3",
-      "size": 11670,
-      "normalized_sha256": "e3701183935294a44c9468f095d3c5f0f083e24aea79b2ddddb32a92b45943c3"
+      "sha256": "918625a6f3dde686281db9f2b5e8f889dcd2750596336e4e022c1bf8ffd612d8",
+      "size": 11730,
+      "normalized_sha256": "918625a6f3dde686281db9f2b5e8f889dcd2750596336e4e022c1bf8ffd612d8"
     },
     "src/execution/worktrees.ts": {
       "role": "index",
@@ -371,9 +371,9 @@
     },
     "src/service.test.ts": {
       "role": "observe",
-      "sha256": "bac6cfada2653d432f00898342c500f2000b18157d3a315d08c6a4579cd5bc5c",
-      "size": 13392,
-      "normalized_sha256": "bac6cfada2653d432f00898342c500f2000b18157d3a315d08c6a4579cd5bc5c"
+      "sha256": "039cafb31b14911d4ea7748c93f30c2613278606b6b4867dc7a5961fe67b9947",
+      "size": 13533,
+      "normalized_sha256": "039cafb31b14911d4ea7748c93f30c2613278606b6b4867dc7a5961fe67b9947"
     },
     "src/shutdown.test.ts": {
       "role": "observe",

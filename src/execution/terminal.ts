@@ -232,7 +232,7 @@ export class TerminalManager {
   }>()
 
   create(id: string, grant: ExecutionGrant, details: Info, request: Args): Terminal {
-    if (!/^[\w-]{22}$/u.test(id) || this.#items.has(id)) throw new RequestError('Invalid or duplicate terminal ID.')
+    if (!/^terminal_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(id) || this.#items.has(id)) throw new RequestError('Invalid or duplicate terminal ID.')
     if ([...this.#items.values()].filter(item => !item.retired).length >= 64) throw new RequestError('Terminal capacity reached.', 'resource_exhausted')
     const terminal = new Terminal(id, details, request)
     this.#items.set(id, { scope: scope(grant), full: grant.fullAccess, terminal,
