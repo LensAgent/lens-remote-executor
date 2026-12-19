@@ -17,10 +17,11 @@
   "lens": {
     "component": "lens-executor",
     "protocols": {
-      "core-executor-rpc": 27
+      "core-executor-rpc": 28
     }
   },
   "files": [
+    "config/audit.json",
     "dist",
     "proto",
     "config/directory-policy.example.json",

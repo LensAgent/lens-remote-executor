@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { DirectoryPolicy, DirectoryPolicyError, directoryOperationPermissions } from './directory-policy.js'
 import { spawn } from 'node:child_process'
@@ -9,13 +9,11 @@ import { fileURLToPath } from 'node:url'
 import * as grpc from '@grpc/grpc-js'
 import * as protoLoader from '@grpc/proto-loader'
 import { componentIdentity } from './identity.js'
-import { AuditLog } from './audit.js'
-import { queryAudit, AuditQueryError } from './audit-query.js'
+import { openAudit } from './audit.js'
 import { loopbackPeer } from './access-policy.js'
-import { ExecutorAccess, claimedClient, metadataText, type ClaimedClient, type PairRecord } from './authorization.js'
+import { ExecutorAccess, metadataText, type PairRecord } from './authorization.js'
 import { ExecutionGrants, RPC_PERMISSIONS, type ExecutionGrant } from './execution-grants.js'
 import { WorkspaceFiles, ResourceBoundaryError, writeAtomic, resolveProtectedResources, type IgnoreStatus, type PlannedChange } from './filesystem.js'
-import { EvidenceStore } from './evidence.js'
 import { IdleMaintenance } from './idle-maintenance.js'
 import { BusinessPolicyError, enforceBusinessPolicy, pathsOverlap } from './business-policy.js'
 import { executePatch } from './patch-transaction.js'
@@ -77,12 +75,11 @@ if (process.env.EXECUTOR_BUSINESS_MODE !== undefined && !['true', 'false'].inclu
 if (businessMode || directoryPolicy) {
   if (process.env.EXECUTOR_AUTO_VERIFY === 'true') throw new Error('Business mode requires client verification.')
   const parent = await realpath(allowedParent)
-  for (const directory of [process.env.EXECUTOR_AUDIT_DIR ?? 'audit', process.env.EXECUTOR_EVIDENCE_DIR ?? 'evidence',
-    process.env.EXECUTOR_STATE_DIR ?? 'executor-state', dirname(resolve(process.env.EXECUTOR_PAIR_PATH ?? 'config/pair.json')),
+  for (const directory of [process.env.EXECUTOR_STATE_DIR ?? 'executor-state', dirname(resolve(process.env.EXECUTOR_PAIR_PATH ?? 'config/pair.json')),
     ...(policyPath === undefined ? [] : [dirname(resolve(policyPath))])]) {
     await mkdir(resolve(directory), { recursive: true })
     if (pathsOverlap(parent, await realpath(resolve(directory)))) {
-      throw new Error('Business mode requires audit, evidence, history and pairing directories outside the shared-file parent.')
+      throw new Error('Business mode requires history and pairing directories outside the shared-file parent.')
     }
   }
 }
@@ -94,8 +91,8 @@ const protectedResources = await resolveProtectedResources([
   { path: `${pairPath}.lock`, kind: 'directory' },
   { path: `${pairPath}.lock.reaper`, kind: 'directory' },
   { path: `${pairPath}.staging`, kind: 'directory' },
-  ...[process.env.EXECUTOR_STATE_DIR ?? 'executor-state', process.env.EXECUTOR_AUDIT_DIR ?? 'audit', process.env.EXECUTOR_EVIDENCE_DIR ?? 'evidence'].map(path => ({ path: resolve(path), kind: 'directory' as const })),
-  ...[policyPath, shellConfigPath, process.env.EXECUTOR_TLS_KEY_FILE, process.env.EXECUTOR_TLS_CERT_FILE, process.env.EXECUTOR_TLS_CA_FILE]
+  ...[process.env.EXECUTOR_STATE_DIR ?? 'executor-state', process.env.EXECUTOR_AUDIT_DIR ?? 'audit'].map(path => ({ path: resolve(path), kind: 'directory' as const })),
+  ...[process.env.LENS_AUDIT_CONFIG ?? 'config/audit.json', policyPath, shellConfigPath, process.env.EXECUTOR_TLS_KEY_FILE, process.env.EXECUTOR_TLS_CERT_FILE, process.env.EXECUTOR_TLS_CA_FILE]
     .filter((path): path is string => path !== undefined).map(path => ({ path: resolve(path), kind: 'file' as const }))
 ])
 const defaultFiles = new WorkspaceFiles(allowedParent, undefined, [], [], () => undefined, protectedResources)
@@ -135,19 +132,18 @@ const grants = new ExecutionGrants(access, async (principal, roots, fullAccess, 
   if (directoryPolicy) for (const action of actions) for (const root of canonical) scopedFiles(principal, action, { full_access: fullAccess }).checkPermissions(root)
   return canonical
 })
+const audit = await openAudit(process.env.LENS_AUDIT_CONFIG ?? 'config/audit.json', resolve(process.env.EXECUTOR_AUDIT_DIR ?? 'audit'))
 const terminals = new TerminalManager()
 access.onRevoked = (clientId, forgetScopes) => {
+  audit.record('security', 'client_revoked', { clientId })
   grants.revokeOwner(clientId, forgetScopes)
   terminals.clear(clientId)
 }
 if (directoryPolicy) directoryPolicy.onChanged = () => {
+  audit.record('security', 'policy_changed', {})
   grants.policyChanged()
   terminals.clear()
 }
-const auditDirectory = resolve(process.env.EXECUTOR_AUDIT_DIR ?? 'audit')
-const audit = await AuditLog.create(auditDirectory, maintenance)
-const evidence = new EvidenceStore(resolve(process.env.EXECUTOR_EVIDENCE_DIR ?? 'evidence'), maintenance)
-await evidence.initialize()
 
 if (!loopback(host) && process.env.EXECUTOR_TLS_ENABLED !== 'true') throw new Error('TLS is required when the Executor listens outside loopback.')
 
@@ -165,9 +161,9 @@ const server = new grpc.Server({
 })
 server.addService(loaded.lens.executor.v1.Executor.service, {
   pairStart: control(call => access.start(call.metadata, call.getPeer())),
-  pairConfirm: asyncControl(call => access.confirm(call.metadata, string(call.request.request_id))),
+  pairConfirm: control(call => access.confirm(call.metadata, string(call.request.request_id))),
   pairStatus: control(call => access.status(call.metadata)),
-  installGrant: asyncControl(call => {
+  installGrant: control(call => {
     if (stopping) throw serviceError('Executor is stopping.', grpc.status.UNAVAILABLE)
     return grants.install(access.authenticate(call.metadata), call.request)
   }),
@@ -178,20 +174,6 @@ server.addService(loaded.lens.executor.v1.Executor.service, {
     const result = grants.revoke(principal, id, epoch)
     terminals.clear(principal.client_id, id, epoch)
     return result
-  }),
-  queryTaskAudit: unary(async (request, _signal, clientId) => {
-    if (clientId === undefined) throw serviceError('Audit queries require an authenticated Core.', grpc.status.PERMISSION_DENIED)
-    try {
-      return await queryAudit(auditDirectory, clientId, string(request.project_id), string(request.task_id),
-        range(request.limit, 100, 1, 500), optionalString(request.cursor) ?? '', path => maintenance.touch(path))
-    } catch (error) {
-      if (!(error instanceof AuditQueryError)) throw error
-      const code = error.reason === 'invalid_cursor' ? grpc.status.INVALID_ARGUMENT
-        : error.reason === 'stale_cursor' ? grpc.status.FAILED_PRECONDITION
-          : error.reason === 'integrity' ? grpc.status.DATA_LOSS
-            : error.reason === 'limit' ? grpc.status.RESOURCE_EXHAUSTED : grpc.status.UNAVAILABLE
-      throw serviceError(error.message, code)
-    }
   }),
   health: unary(() => ({
     status: 'ok',
@@ -310,7 +292,7 @@ server.addService(loaded.lens.executor.v1.Executor.service, {
         signal.throwIfAborted()
         const next = { ...localGrants, [clientId]: [...new Set([...(localGrants[clientId] ?? []), root])] }
         await mkdir(dirname(localGrantsPath), { recursive: true })
-        await audit.append({ event_type: 'local_folder_consent_granted', client_id: clientId, path: root, permissions: ['list', 'read', 'search', 'write'], source: 'native_desktop_confirmation' })
+        audit.record('security', 'local_folder_consent_granted', { clientId })
         await writeAtomic(localGrantsPath, Buffer.from(JSON.stringify(next, null, 2)))
         await chmod(localGrantsPath, 0o600)
         localGrants = next
@@ -365,18 +347,18 @@ function stopGracefully(): void {
  * That is also why these are separate messages instead of fields on Health, which does report paths
  * and does require verification.
  */
-function control(handler: (call: UnaryCall) => ObjectValue): (call: UnaryCall, callback: Callback) => void {
+function control(handler: (call: UnaryCall) => ObjectValue | Promise<ObjectValue>): (call: UnaryCall, callback: Callback) => void {
   return (call, callback) => {
-    try {
-      callback(null, handler(call))
-    } catch (error) {
-      callback(asServiceError(error), null)
-    }
+    const method = call.getPath().split('/').at(-1) ?? ''
+    void Promise.resolve().then(() => handler(call)).then(response => {
+      if (method !== 'Identity' && method !== 'PairStatus') audit.record('security', method, { status: grpc.status.OK })
+      callback(null, response)
+    }, (error: unknown) => {
+      const failure = asServiceError(error)
+      audit.record('security', method, { status: failure.code })
+      callback(failure, null)
+    })
   }
-}
-
-function asyncControl(handler: (call: UnaryCall) => Promise<ObjectValue>): (call: UnaryCall, callback: Callback) => void {
-  return (call, callback) => { void Promise.resolve().then(() => handler(call)).then(response => callback(null, response), (error: unknown) => callback(asServiceError(error), null)) }
 }
 
 function identitySummary(): ObjectValue {
@@ -396,7 +378,7 @@ function requireLoopbackPeer(peer: string): void {
 }
 
 function requireAcceptingWork(): void {
-  // Authorization and audit awaits may outlive the start of shutdown.
+  // Authorization checks may outlive the start of shutdown.
   if (stopping) throw serviceError('Executor is stopping.', grpc.status.UNAVAILABLE)
 }
 
@@ -422,42 +404,21 @@ function unary(handler: (request: ObjectValue, signal: AbortSignal, clientId: st
     // the handler must not run until that decision has been made.
     void (async () => {
       if (stopping) { callback(serviceError('Executor is stopping.', grpc.status.UNAVAILABLE), null); return }
-      const operationId = randomUUID()
-      let claimed: ClaimedClient | null = null
-      try { claimed = claimedClient(call.metadata) } catch { /* Invalid claims remain unauthenticated. */ }
-      const context = Object.fromEntries(['task', 'project', 'workspace', 'agent', 'call'].map(name => {
-        const value = call.metadata.get(`x-lens-${name}-id`)[0]
-        return [`${name}_id`, typeof value === 'string' && /^[A-Za-z0-9:._-]{1,256}$/u.test(value) ? value : null]
-      }))
-      const base = {
-        operation_id: operationId, rpc: call.getPath(), client_reported_context: context,
-        claimed_client_id: claimed?.clientId ?? null, identity_assurance: 'pair_credential',
-        // Do not persist commands, arguments, search patterns, file bodies, environment or error messages.
-        requested_path: typeof call.request.path === 'string' ? call.request.path.slice(0, 4096) : null,
-        full_access_requested: call.request.full_access === true
-      }
-      const record = async (event: Readonly<Record<string, unknown>>): Promise<boolean> => {
-        try { await audit.append({ ...base, ...event }); return true }
-        catch { callback(serviceError('Audit storage is unavailable; operation outcome may be unknown.', grpc.status.UNAVAILABLE), null); return false }
-      }
-      // Health probes are not business operations and would otherwise dominate the log.
-      const audited = !call.getPath().endsWith('/Health')
+      const method = call.getPath().split('/').at(-1) ?? ''
       let principal: PairRecord
       try {
         principal = access.authenticate(call.metadata)
       } catch (error) {
         const now = performance.now()
         if (now >= rejectionWindowEnd) { rejectionWindowEnd = now + 1000; rejectionCount = 0 }
-        if (audited && rejectionCount++ < 8 && !await record({ event_type: 'rpc_rejected', reason_code: 'CLIENT_NOT_VERIFIED', paired_client: false })) return
+        if (rejectionCount++ < 8) audit.record('security', 'authentication_failed', { method })
         callback(asServiceError(error), null)
         return
       }
-      if (audited && !await record({ event_type: 'rpc_started' })) return
       const controller = new AbortController()
       const cancel = (): void => controller.abort(new Error('RPC cancelled.'))
       call.once('cancelled', cancel)
       if (call.cancelled) cancel()
-      const method = call.getPath().split('/').at(-1) ?? ''
       if (method === 'RunCommand' || method === 'ChooseWorkspaceFolder') commandControllers.add(controller)
       let release: (() => void) | undefined
       try {
@@ -476,7 +437,6 @@ function unary(handler: (request: ObjectValue, signal: AbortSignal, clientId: st
         }
         release = binding?.release
         const request = binding?.request ?? call.request
-        if (audited && !await record({ event_type: 'rpc_admitted', access_check_passed: true, authenticated_client_id: principal.client_id, grant_id: grant?.id ?? null })) return
         if (localFolderConsent && call.request.full_access === true) throw serviceError('Local folder consent does not permit full-access bypass.', grpc.status.PERMISSION_DENIED)
         if (businessMode) enforceBusinessPolicy(method, request)
         const execute = (): Promise<ObjectValue> => fileContext.run(scopedFiles(principal, method, request), async () => {
@@ -486,39 +446,16 @@ function unary(handler: (request: ObjectValue, signal: AbortSignal, clientId: st
           if (method === 'EditFile') await files.canonical(strings(request.workspace_paths), string(request.path), request.full_access === true)
           return handler(request, controller.signal, principal.client_id, call)
         })
-        let response = await (grant === undefined ? execute() : authorizationContext.run({ grant, method }, execute))
+        const response = await (grant === undefined ? execute() : authorizationContext.run({ grant, method }, execute))
         if (grant) grants.assert(grant, method)
         controller.signal.throwIfAborted()
-        let receipt
-        if (method === 'ReadFile' && Array.isArray(response.files)) {
-          const bytes = Buffer.from(JSON.stringify(response.files))
-          receipt = await evidence.capture(bytes, {
-            scope: 'returned_text', offset: 0, next_offset: bytes.length,
-            source_size_bytes: bytes.length, complete: !response.truncated
-          })
-        } else if (call.getPath().endsWith('/ReadFile')) {
-          const bytes = Buffer.from(text(response.content), 'utf8')
-          receipt = await evidence.capture(bytes, {
-            scope: response.kind === 'directory' ? 'directory_listing' : 'returned_text',
-            offset: Number(response.offset), next_offset: Number(response.next_offset),
-            source_size_bytes: Number(response.size_bytes), complete: response.eof === true && response.offset === 0
-          })
-        } else if (call.getPath().endsWith('/ViewImage')) {
-          const bytes = Buffer.from(text(response.data), 'base64')
-          receipt = await evidence.capture(bytes, {
-            scope: 'returned_image', offset: 0, next_offset: bytes.length,
-            source_size_bytes: bytes.length, complete: true
-          })
-        }
-        if (receipt !== undefined) response = { ...response, evidence: receipt }
-        if (grant) grants.assert(grant, method)
-        controller.signal.throwIfAborted()
-        if (audited && !await record({ event_type: 'rpc_completed', access_check_passed: true, ...(receipt === undefined ? {} : { evidence: receipt }) })) return
+        if (method !== 'Health') audit.record('rpc', method, { clientId: principal.client_id, status: grpc.status.OK })
         callback(null, response)
       } catch (error) {
         const denied = error instanceof ResourceBoundaryError || error instanceof BusinessPolicyError || error instanceof DirectoryPolicyError
         const failure = asServiceError(error, controller.signal.aborted)
-        if (audited && !await record({ event_type: denied ? 'resource_denied' : 'rpc_failed', ...(denied ? { reason_code: error.reasonCode } : {}), grpc_code: failure.code, access_check_passed: true, cancelled: controller.signal.aborted })) return
+        const security = denied || failure.code === grpc.status.PERMISSION_DENIED || failure.code === grpc.status.UNAUTHENTICATED
+        audit.record(security ? 'security' : 'rpc', method, { clientId: principal.client_id, status: failure.code, reason: denied ? error.reasonCode : undefined })
         callback(failure, null)
       } finally {
         release?.()

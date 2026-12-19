@@ -143,7 +143,6 @@ test('service pairs, grants a workspace search and drains through the Shutdown R
     const batch = await read({ files: [{ path: 'chars.txt', start_line: 2 }, { path: 'chars.txt' }, { path: 'sample.txt' }], max_bytes: 10 })
     assert.deepEqual((batch.files as { content: string }[]).map(page => page.content), ['second', '你'])
     assert.equal(batch.truncated, true)
-    assert.ok(batch.evidence)
     await assert.rejects(read({ files: [{ path: 'sample.txt' }, { path: '../config/pair.json' }] }))
     const listing = await read({ path: '.', max_lines: 1 })
     await writeFile(join(workspace, 'extra.txt'), 'extra')

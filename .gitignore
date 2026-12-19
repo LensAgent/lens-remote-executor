@@ -23,6 +23,7 @@ config/pair.json
 # Any non-example config may contain credentials, private endpoints, or TLS paths.
 config/*
 !config/pair.example.json
+!config/audit.json
 !config/directory-policy.example.json
 secrets/
 credentials/

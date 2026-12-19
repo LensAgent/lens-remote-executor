@@ -6,7 +6,7 @@ interface Entry {
   readonly cool: (current: () => boolean) => Promise<boolean>
 }
 
-/** One process-owned queue bounds idle work across Evidence, audit and file history. */
+/** One process-owned queue bounds idle work for file history. */
 export class IdleMaintenance {
   readonly #entries = new Map<string, Entry>()
   readonly #now: () => number
