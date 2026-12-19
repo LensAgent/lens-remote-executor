@@ -84,9 +84,7 @@ export class DirectoryPolicy {
         || !('directories' in entry) || !Array.isArray(entry.directories)
         || ids.has(entry.client_id)) throw new DirectoryPolicyError('Invalid directory policy client.')
       ids.add(entry.client_id)
-      const directories = await Promise.all((entry.directories as unknown[]).map(async value => {
-        // Legacy string grants retain their previous read-only behavior; write always requires an explicit grant.
-        const directory = typeof value === 'string' ? { path: value, permissions: ['list', 'read', 'search'] } : value
+      const directories = await Promise.all((entry.directories as unknown[]).map(async directory => {
         if (typeof directory !== 'object' || directory === null || !('path' in directory) || typeof directory.path !== 'string' || !isAbsolute(directory.path)
           || !('permissions' in directory) || !Array.isArray(directory.permissions)
           || directory.permissions.some((permission: unknown) => typeof permission !== 'string' || !['list', 'read', 'search', 'write'].includes(permission))) throw new DirectoryPolicyError('Invalid directory permissions.')

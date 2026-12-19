@@ -189,30 +189,30 @@ function matches(hash: string | null, token: string): boolean {
 function parsePairDocument(source: string): PairDocument {
   const value: unknown = JSON.parse(source)
   if (!value || typeof value !== 'object' || !('clients' in value) || !Array.isArray(value.clients)) throw new Error('Invalid pairing document.')
-  const doc = value as Record<string, unknown>, legacy = doc.schema_version === undefined
-  if (!legacy && (doc.schema_version !== 2 || !Number.isSafeInteger(doc.revision) || Number(doc.revision) < 0)) throw new Error('Invalid pairing revision.')
+  const doc = value as Record<string, unknown>
+  if ((doc.schema_version !== 2 || !Number.isSafeInteger(doc.revision) || Number(doc.revision) < 0)) throw new Error('Invalid pairing revision.')
   const seen = new Set<string>()
   const clients = value.clients.map((raw: unknown): PairRecord => {
     if (!raw || typeof raw !== 'object') throw new Error('Invalid pairing record.')
     const entry = raw as Record<string, unknown>
     if (typeof entry.client_id !== 'string' || seen.has(entry.client_id) || !['native', 'browser'].includes(String(entry.client_kind))) throw new Error('Invalid pairing identity.')
     seen.add(entry.client_id)
-    const state = legacy ? entry.isVerified === true ? 'active' : 'revoked' : entry.state
+    const state = entry.state
     const hash = entry.credentialHash ?? null
     if (!['pending', 'active', 'revoked'].includes(String(state)) || (hash !== null && (typeof hash !== 'string' || !/^[a-f0-9]{64}$/u.test(hash)))) throw new Error('Invalid pairing credential.')
-    if (!legacy && ((state === 'active') !== (entry.isVerified === true))) throw new Error('Inconsistent pairing state.')
-    const permissions = entry.permissions ?? (legacy ? [...DEFAULT_PERMISSIONS] : [])
-    const projectIds = entry.project_ids ?? (legacy ? ['*'] : [])
+    if (((state === 'active') !== (entry.isVerified === true))) throw new Error('Inconsistent pairing state.')
+    const permissions = entry.permissions
+    const projectIds = entry.project_ids
     if (!Array.isArray(permissions) || permissions.some(item => typeof item !== 'string') || !Array.isArray(projectIds) || projectIds.some(item => typeof item !== 'string')) throw new Error('Invalid pairing permissions.')
-    const epoch = entry.auth_epoch ?? 0, revision = entry.policy_revision ?? 0
+    const epoch = entry.auth_epoch, revision = entry.policy_revision
     if (!Number.isSafeInteger(epoch) || Number(epoch) < 0 || !Number.isSafeInteger(revision) || Number(revision) < 0) throw new Error('Invalid pairing version.')
     const nullable = (field: string): string | null => typeof entry[field] === 'string' ? entry[field] : null
     return { client_id: entry.client_id, client_kind: entry.client_kind as 'native' | 'browser', state: state as PairRecord['state'], isVerified: entry.isVerified === true,
-      credentialHash: hash, request_id: nullable('request_id'), request_expires_at: nullable('request_expires_at'), auto_approve: !legacy && entry.auto_approve === true,
+      credentialHash: hash, request_id: nullable('request_id'), request_expires_at: nullable('request_expires_at'), auto_approve: entry.auto_approve === true,
       auth_epoch: Number(epoch), policy_revision: Number(revision), permissions, project_ids: projectIds, mac: nullable('mac'), hardware_id: nullable('hardware_id'), browser_fingerprint: nullable('browser_fingerprint'),
       label: nullable('label'), first_seen_at: nullable('first_seen_at') ?? new Date().toISOString(), last_seen_at: nullable('last_seen_at') ?? new Date().toISOString() }
   })
-  return { schema_version: 2, revision: Number(doc.revision ?? 0), clients }
+  return { schema_version: 2, revision: Number(doc.revision), clients }
 }
 
 function expiredPending(record: PairRecord): boolean {
