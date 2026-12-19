@@ -13,7 +13,8 @@ type Info = { launch_call_id: string; command: string; command_truncated: boolea
 type State = 'running' | 'input' | 'ready' | 'idle' | 'exited'
 
 function scope(grant: ExecutionGrant): string {
-  return JSON.stringify([grant.owner, grant.ownerEpoch, grant.scopeId, grant.scopeEpoch,
+  // Each device uses its own grant to access the same Core and workspace.
+  return JSON.stringify([grant.owner, grant.ownerEpoch,
     grant.projectId, grant.taskId, grant.agentId, grant.workspaceId, grant.roots])
 }
 
@@ -266,8 +267,7 @@ export class TerminalManager {
     return [...this.#items.values()].filter(item => !item.retired && item.scope === owner && (!item.full || grant.fullAccess)).map(item => item.terminal.describe())
   }
 
-  // No future grant can drain a revoked scope. Release its spools even if
-  // the process already exited before revocation.
+  // Revoking the launch grant's scope also retires any remaining spools.
   clear(owner?: string, scopeId?: string, epoch?: number): void {
     for (const [id, item] of this.#items) {
       if (owner !== undefined && item.owner !== owner) continue
