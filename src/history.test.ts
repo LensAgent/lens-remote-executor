@@ -378,7 +378,7 @@ test('Windows workspace aliases and device names are refused before paths, locks
     await assert.rejects(history.prepare(workspaceId, 'call', []), invalid)
     await assert.rejects(history.read(workspaceId, 'first'), invalid)
     await assert.rejects(history.delete(workspaceId, ['first']), invalid)
-    await assert.rejects(history.once(workspaceId, 'call', 'digest', () => { invoked = true; return Promise.resolve() }), invalid)
+    await assert.rejects(history.once(workspaceId, 'call', () => { invoked = true; return Promise.resolve() }), invalid)
   }
   assert.equal(invoked, false)
   assert.equal((await history.read('workspace', 'first'))?.sequence, 1)
@@ -535,4 +535,57 @@ test('idle GC never recreates a history repository removed after its existence c
     assert.equal(removed, true)
     await assert.rejects(originalAccess(gitDir), { code: 'ENOENT' })
   } finally { access.mock.restore(); syncBuiltinESMExports() }
+})
+
+test('runGit disables hooks using an untraversable device path and sanitizes inherited GIT_* env vars', async t => {
+  const { prepare } = await setup(t)
+  const expectedHooks = process.platform === 'win32' ? 'core.hooksPath=\\\\.\\NUL' : 'core.hooksPath=/dev/null'
+  const originalSpawn = childProcess.spawn
+  const seenHooks: string[] = []
+  let sawInheritedGitDir = false
+  const prevGitDir = process.env.GIT_DIR
+  const prevGitParams = process.env.GIT_CONFIG_PARAMETERS
+  process.env.GIT_DIR = '/nonexistent-git-dir'
+  process.env.GIT_CONFIG_PARAMETERS = "'core.autocrlf=true'"
+  const spawn = t.mock.method(childProcess, 'spawn', (...args: Parameters<typeof childProcess.spawn>) => {
+    const argv = args[1]
+    const idx = argv.indexOf('-c')
+    const flag = idx >= 0 ? argv[idx + 1] : undefined
+    if (typeof flag === 'string') seenHooks.push(flag)
+    const env = args[2].env ?? {}
+    if (env.GIT_DIR !== undefined || env.GIT_CONFIG_PARAMETERS !== undefined) sawInheritedGitDir = true
+    return originalSpawn(...args)
+  })
+  syncBuiltinESMExports()
+  try {
+    await prepare('sanitized', null, Buffer.from('ok'))
+  } finally {
+    if (prevGitDir === undefined) delete process.env.GIT_DIR
+    else process.env.GIT_DIR = prevGitDir
+    if (prevGitParams === undefined) delete process.env.GIT_CONFIG_PARAMETERS
+    else process.env.GIT_CONFIG_PARAMETERS = prevGitParams
+    spawn.mock.restore()
+    syncBuiltinESMExports()
+  }
+  assert.ok(seenHooks.length > 0)
+  assert.ok(seenHooks.every(flag => flag === expectedHooks), seenHooks.join(', '))
+  assert.equal(sawInheritedGitDir, false)
+})
+
+test('history.delete deduplicates repeated callIds and callId rejects .LOCK and Windows device names', async t => {
+  const { history, prepare } = await setup(t)
+  await prepare('dup-call', null, Buffer.from('content'))
+  const deleted = await history.delete('workspace', ['dup-call', 'dup-call'])
+  assert.equal(deleted.deleted, 1)
+  assert.equal(deleted.missing, 0)
+  assert.equal(await history.read('workspace', 'dup-call'), null)
+
+  await assert.rejects(history.read('workspace', 'bad.LOCK'), (error: unknown) =>
+    error instanceof RequestError && error.kind === 'invalid_argument')
+  if (process.platform === 'win32') {
+    for (const device of ['CON', 'nul.txt', 'COM1', 'LPT9.log', 'CONIN$']) {
+      await assert.rejects(history.read('workspace', device), (error: unknown) =>
+        error instanceof RequestError && error.kind === 'invalid_argument', device)
+    }
+  }
 })

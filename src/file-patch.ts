@@ -33,7 +33,9 @@ export function parsePatch(patch: string): PatchSection[] {
       section.operation = 'delete'
     } else if (header[1] === 'Add') {
       section.operation = 'add'
-      while (lines[i]?.startsWith('+')) section.content += (lines[i++] ?? '').slice(1) + '\n'
+      const added: string[] = []
+      while (lines[i]?.startsWith('+')) added.push((lines[i++] ?? '').slice(1))
+      section.content = added.length > 0 ? added.join('\n') + '\n' : ''
     } else {
       if (lines[i]?.startsWith('*** Move to: ')) {
         section.operation = 'move'
@@ -59,14 +61,28 @@ export function parsePatch(patch: string): PatchSection[] {
   return sections
 }
 
+const normalizers: readonly ((s: string) => string)[] = [
+  (s: string) => s,
+  (s: string) => s.trimEnd(),
+  (s: string) => s.trim()
+]
+
 // Prefer exact matches. With a whitespace fallback, preserve all unchanged lines verbatim.
-function locate(path: string, lines: string[], expected: string[], from: number, eof: boolean, hunk_index: number): number {
-  for (const normalize of [(s: string) => s, (s: string) => s.trimEnd(), (s: string) => s.trim()]) {
+function locate(path: string, lines: readonly string[], normalizedCache: (readonly string[] | undefined)[],
+  expected: readonly string[], from: number, eof: boolean, hunk_index: number): number {
+  for (let pass = 0; pass < normalizers.length; pass++) {
+    const normalize = normalizers[pass]
+    if (normalize === undefined) continue
+    const haystack = normalizedCache[pass] ?? (normalizedCache[pass] = pass === 0 ? lines : lines.map(normalize))
     const wanted = expected.map(normalize)
-    const last = lines.length - wanted.length
+    const last = haystack.length - wanted.length
     let found = -1
     for (let index = eof ? Math.max(from, last) : from; index <= last; index++) {
-      if (!wanted.every((line, offset) => normalize(lines[index + offset] ?? '') === line)) continue
+      let matched = true
+      for (let offset = 0; offset < wanted.length; offset++) {
+        if (haystack[index + offset] !== wanted[offset]) { matched = false; break }
+      }
+      if (!matched) continue
       if (found >= 0) fileError('PATCH_AMBIGUOUS', path, 'Multiple matches. Supply a unique anchor or more context.', {
         hunk_index, candidates: [found, index].map(i => ({ line: i + 1, snippet: lines[i]?.slice(0, 256) }))
       })
@@ -83,13 +99,14 @@ export function applyHunks(section: PatchSection, source: string): string {
   const lines = source.slice(bom.length).split(/(\r\n|\n|\r)/u)
   if (lines.at(-1) === '') lines.pop()
   const text = lines.filter((_, i) => i % 2 === 0)
+  const normalizedCache: (readonly string[] | undefined)[] = [undefined, undefined, undefined]
   const out: string[] = []
   let consumed = 0
   for (const [index, hunk] of section.hunks.entries()) {
     let from = consumed
-    for (const anchor of hunk.anchors) from = locate(section.path, text, [anchor], from, false, index) + 1
+    for (const anchor of hunk.anchors) from = locate(section.path, text, normalizedCache, [anchor], from, false, index) + 1
     const old = hunk.lines.filter(line => line[0] !== '+').map(line => line.slice(1))
-    const start = old.length ? locate(section.path, text, old, from, hunk.eof, index)
+    const start = old.length ? locate(section.path, text, normalizedCache, old, from, hunk.eof, index)
       : hunk.anchors.length && !hunk.eof ? from : text.length
     const ending = lines[start * 2 + 1] ?? lines[start * 2 - 1] ?? lines[start * 2 - 3] ?? '\n'
     out.push(lines.slice(consumed * 2, start * 2).join(''))

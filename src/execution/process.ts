@@ -1,6 +1,19 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import type { Writable } from 'node:stream'
 
+const PROXY_ENV = ['ALL_PROXY', 'FTP_PROXY', 'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY'] as const
+const BOOTSTRAP_ENV = new Set<string>([
+  'COMSPEC', 'LANG', 'LANGUAGE', 'LC_ALL', 'LC_CTYPE', 'PATH', 'PATHEXT', 'SYSTEMROOT',
+  'TEMP', 'TMP', 'TMPDIR', 'TZ', 'WINDIR',
+  ...PROXY_ENV,
+  ...PROXY_ENV.map((name) => name.toLowerCase())
+])
+const ALLOWED_ENV = new Set<string>([
+  ...BOOTSTRAP_ENV,
+  'APPDATA', 'CI', 'HOME', 'HOMEDRIVE', 'HOMEPATH', 'LOCALAPPDATA', 'NODE_ENV',
+  'USER', 'USERPROFILE', 'USERNAME', 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME'
+])
+
 export interface ProcessObserver {
   readonly interactive: boolean
   ready(stdin: Writable | null, stop: () => void, pid: number): void
@@ -29,14 +42,17 @@ export function runProcess(
   outputLimitBytes: number,
   signal?: AbortSignal,
   environment: Readonly<Record<string, string>> = {},
-  observer?: ProcessObserver
+  observer?: ProcessObserver,
+  trustedEnvironment?: Readonly<Record<string, string>>
 ): Promise<ProcessResult> {
   return new Promise((resolve) => {
     signal?.throwIfAborted()
     const started = performance.now()
+    const baseEnv = processEnvironment(environment)
+    const env = trustedEnvironment === undefined ? baseEnv : { ...baseEnv, ...trustedEnvironment }
     const child = spawn(command, args, {
       cwd,
-      env: processEnvironment(environment),
+      env,
       shell: false,
       stdio: [observer?.interactive ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       windowsHide: true,
@@ -54,7 +70,6 @@ export function runProcess(
     let termination: Promise<void> | undefined
     const closed = new Promise<void>((accept) => child.once('close', () => accept()))
     const collect = (stream: 'stdout' | 'stderr', chunk: Buffer): void => {
-      // Terminals own their unread data. Avoid creating another complete copy here.
       if (observer) return observer.output(stream, chunk)
       const remaining = Math.max(0, outputLimitBytes - stdoutBytes - stderrBytes)
       const accepted = Math.min(remaining, chunk.byteLength)
@@ -71,23 +86,28 @@ export function runProcess(
     child.stdout?.on('data', (chunk: Buffer) => collect('stdout', chunk))
     child.stderr?.on('data', (chunk: Buffer) => collect('stderr', chunk))
     child.once('error', (error) => { startError = error.message })
+    let timeout: NodeJS.Timeout | undefined
     const stop = (): void => { termination ??= terminateTree(child, closed) }
     const onAbort = (): void => {
+      if (timedOut) return
       cancelled = true
+      if (timeout !== undefined) clearTimeout(timeout)
       stop()
     }
-    // Writes report errors through their callbacks. A child may also close its input independently.
     child.stdin?.on('error', () => child.stdin?.destroy())
     child.once('spawn', () => observer?.ready(child.stdin, onAbort, child.pid ?? 0))
     signal?.addEventListener('abort', onAbort, { once: true })
     if (signal?.aborted === true) onAbort()
-    const timeout = setTimeout(() => {
-      timedOut = true
-      stop()
-    }, timeoutMs)
+    else {
+      timeout = setTimeout(() => {
+        if (cancelled) return
+        timedOut = true
+        stop()
+      }, timeoutMs)
+    }
     child.once('close', (code, closeSignal) => {
       void (async () => {
-        clearTimeout(timeout)
+        if (timeout !== undefined) clearTimeout(timeout)
         signal?.removeEventListener('abort', onAbort)
         await termination
         resolve({
@@ -109,33 +129,15 @@ export function runProcess(
 }
 
 export function processEnvironment(explicit: Readonly<Record<string, string>> = {}): NodeJS.ProcessEnv {
-  // Proxy settings are inherited, not just permitted. On a network whose egress runs through a
-  // proxy, a command without them reaches nothing -- and the caller cannot supply what it does not
-  // know. They describe how to reach the network, like PATH describes how to find a binary, so they
-  // belong with the bootstrap set rather than the credentials the allowlist exists to keep out.
-  //
-  // A proxy URL can embed credentials. That is the one case where this leaks something to a
-  // subprocess, and it is the deployment's choice: the value is already in the Executor's own
-  // environment, readable by anything running as the same user.
-  const proxy = ['ALL_PROXY', 'FTP_PROXY', 'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY']
-  const bootstrap = new Set([
-    'COMSPEC', 'LANG', 'LANGUAGE', 'LC_ALL', 'LC_CTYPE', 'PATH', 'PATHEXT', 'SYSTEMROOT',
-    'TEMP', 'TMP', 'TMPDIR', 'TZ', 'WINDIR',
-    ...proxy,
-    // Both spellings are honoured by curl, git and the Go and Python toolchains, and a process
-    // reading only the lowercase form would otherwise miss an inherited setting.
-    ...proxy.map((name) => name.toLowerCase())
-  ])
-  const allowed = new Set([...bootstrap, 'APPDATA', 'CI', 'HOME', 'HOMEDRIVE', 'HOMEPATH', 'LOCALAPPDATA', 'NODE_ENV', 'USER', 'USERPROFILE', 'USERNAME', 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME'])
-  const normalize = (name: string): string => process.platform === 'win32' ? name.toUpperCase() : name
+  const isWin = process.platform === 'win32'
   const selected = new Map<string, readonly [string, string]>()
   for (const [name, value] of Object.entries(process.env)) {
-    const key = normalize(name)
-    if (value !== undefined && bootstrap.has(key)) selected.set(key, [name, value])
+    const key = isWin ? name.toUpperCase() : name
+    if (value !== undefined && BOOTSTRAP_ENV.has(key)) selected.set(key, [name, value])
   }
   for (const [name, value] of Object.entries(explicit)) {
-    const key = normalize(name)
-    if (allowed.has(key)) selected.set(key, [name, value])
+    const key = isWin ? name.toUpperCase() : name
+    if (ALLOWED_ENV.has(key)) selected.set(key, [name, value])
   }
   return Object.fromEntries(selected.values())
 }

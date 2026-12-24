@@ -1,15 +1,12 @@
-import { createHash } from 'node:crypto'
-import { readFile, realpath, stat } from 'node:fs/promises'
-import { watch, type FSWatcher } from 'node:fs'
-import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
+import { realpath, stat } from 'node:fs/promises'
+import { isAbsolute, resolve } from 'node:path'
+import { containsDirectory } from './path-utils.js'
+import { WatchedFile } from './watched-file.js'
+
+export { containsDirectory }
 
 export class DirectoryPolicyError extends Error {
   readonly reasonCode = 'CLIENT_DIRECTORY_DENIED'
-}
-
-export function containsDirectory(root: string, path: string): boolean {
-  const value = relative(root, path)
-  return value === '' || (!isAbsolute(value) && value !== '..' && !value.startsWith(`..${sep}`))
 }
 
 export type DirectoryPermission = 'list' | 'read' | 'search' | 'write'
@@ -39,57 +36,56 @@ export function directoryOperationPermissions(method: string, request: Readonly<
 /** Administrator-owned authorization for an already authenticated Core. Requests use the current snapshot. */
 export class DirectoryPolicy {
   #snapshot: readonly Grant[] | undefined
-  #digest = ''
-  #watcher: FSWatcher | undefined
-  #poll: NodeJS.Timeout | undefined
-  #tail = Promise.resolve()
+  readonly #watched: WatchedFile<readonly Grant[]>
   onChanged: () => void = () => undefined
-  private constructor(readonly path: string, readonly parent: string) {}
+
+  private constructor(readonly path: string, readonly parent: string) {
+    this.#watched = new WatchedFile({
+      path,
+      parse: source => this.parse(source),
+      onUpdate: next => {
+        this.#snapshot = next
+        this.onChanged()
+      },
+      onError: () => {
+        this.#snapshot = undefined
+        this.onChanged()
+      }
+    })
+  }
 
   static async load(path: string, parent: string): Promise<DirectoryPolicy> {
     const policy = new DirectoryPolicy(resolve(path), await realpath(parent))
-    await policy.reload()
-    try {
-      policy.#watcher = watch(await realpath(dirname(policy.path)), (_event, file) => {
-        if (file === null || file === basename(policy.path)) void policy.reload().catch(() => undefined)
-      })
-      policy.#watcher.unref()
-    } catch { /* Periodic reconciliation still enforces changes and read failures. */ }
-    policy.#poll = setInterval(() => { void policy.reload().catch(() => undefined) }, 1000)
-    policy.#poll.unref()
+    await policy.#watched.start()
     return policy
   }
 
-  close(): void { this.#watcher?.close(); clearInterval(this.#poll) }
-  reload(): Promise<void> {
-    const operation = this.#tail.then(async () => {
-      try {
-        const source = await readFile(this.path, 'utf8'), hash = createHash('sha256').update(source).digest('hex')
-        if (hash === this.#digest && this.#snapshot !== undefined) return
-        const next = await this.parse(source)
-        this.#snapshot = next; this.#digest = hash; this.onChanged()
-      } catch (error) { this.#snapshot = undefined; this.#digest = ''; this.onChanged(); throw error }
-    })
-    this.#tail = operation.catch(() => undefined)
-    return operation
-  }
+  close(): void { this.#watched.close() }
+  reload(): Promise<void> { return this.#watched.reload() }
 
   private async parse(source: string): Promise<readonly Grant[]> {
     const document: unknown = JSON.parse(source)
-    if (typeof document !== 'object' || document === null || !('clients' in document) || !Array.isArray(document.clients)) throw new DirectoryPolicyError('Invalid directory policy.')
+    if (typeof document !== 'object' || document === null || Array.isArray(document)) throw new DirectoryPolicyError('Invalid directory policy.')
+    const rawClients = (document as Record<string, unknown>).clients
+    if (!Array.isArray(rawClients)) throw new DirectoryPolicyError('Invalid directory policy.')
     const ids = new Set<string>()
     const grants: Grant[] = []
-    for (const entry of document.clients as unknown[]) {
-      if (typeof entry !== 'object' || entry === null || !('client_id' in entry) || typeof entry.client_id !== 'string'
-        || !('directories' in entry) || !Array.isArray(entry.directories)
-        || ids.has(entry.client_id)) throw new DirectoryPolicyError('Invalid directory policy client.')
+    for (const rawEntry of rawClients as unknown[]) {
+      if (typeof rawEntry !== 'object' || rawEntry === null || Array.isArray(rawEntry)) throw new DirectoryPolicyError('Invalid directory policy client.')
+      const entry = rawEntry as Record<string, unknown>
+      if (typeof entry.client_id !== 'string' || !Array.isArray(entry.directories) || ids.has(entry.client_id)) {
+        throw new DirectoryPolicyError('Invalid directory policy client.')
+      }
       ids.add(entry.client_id)
-      const directories = await Promise.all((entry.directories as unknown[]).map(async directory => {
-        if (typeof directory !== 'object' || directory === null || !('path' in directory) || typeof directory.path !== 'string' || !isAbsolute(directory.path)
-          || !('permissions' in directory) || !Array.isArray(directory.permissions)
-          || directory.permissions.some((permission: unknown) => typeof permission !== 'string' || !['list', 'read', 'search', 'write'].includes(permission))) throw new DirectoryPolicyError('Invalid directory permissions.')
-        const path = directory.path
-        const canonical = await realpath(path)
+      const directories = await Promise.all((entry.directories as unknown[]).map(async rawDir => {
+        if (typeof rawDir !== 'object' || rawDir === null || Array.isArray(rawDir)) throw new DirectoryPolicyError('Invalid directory permissions.')
+        const directory = rawDir as Record<string, unknown>
+        if (typeof directory.path !== 'string' || !isAbsolute(directory.path)
+          || !Array.isArray(directory.permissions)
+          || directory.permissions.some((permission: unknown) => typeof permission !== 'string' || !['list', 'read', 'search', 'write'].includes(permission))) {
+          throw new DirectoryPolicyError('Invalid directory permissions.')
+        }
+        const canonical = await realpath(directory.path)
         if (!containsDirectory(this.parent, canonical) || !(await stat(canonical)).isDirectory()) throw new DirectoryPolicyError('Invalid directory policy root.')
         return { path: canonical, permissions: directory.permissions as DirectoryPermission[] }
       }))

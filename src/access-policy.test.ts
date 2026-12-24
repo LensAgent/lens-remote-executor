@@ -36,4 +36,16 @@ describe('loopbackPeer', () => {
       assert.equal(loopbackPeer(peer), false, JSON.stringify(peer))
     }
   })
+
+  it('refuses malformed brackets, missing ports and invalid IPv4 octets', () => {
+    for (const peer of [
+      'ipv6:[::1]evil:80',
+      'ipv4:[::1]:80',
+      'ipv4:0127.0.0.1:80',
+      'ipv4:127.0.0.1',
+      'ipv4:127.0.0.256:80'
+    ]) {
+      assert.equal(loopbackPeer(peer), false, peer)
+    }
+  })
 })

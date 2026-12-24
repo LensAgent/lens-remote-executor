@@ -1,33 +1,40 @@
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises'
 import { DatabaseSync } from 'node:sqlite'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { errnoCode, isSqliteBusy, pathKey } from './path-utils.js'
 
 const writers = new Map<string, Promise<void>>()
 
 /** Shared with Core and Launcher: the lock covers the complete read/check/replace transaction. */
 export async function withPairLock<T>(path: string, operation: () => Promise<T>): Promise<T> {
-  const previous = writers.get(path) ?? Promise.resolve()
-  const result = previous.then(() => transact(path, operation))
+  const normalized = resolve(path)
+  const key = pathKey(normalized)
+  const previous = writers.get(key) ?? Promise.resolve()
+  const result = previous.then(() => transact(normalized, operation))
   const tail = result.then(() => {}, () => {})
-  writers.set(path, tail)
-  try { return await result } finally { if (writers.get(path) === tail) writers.delete(path) }
+  writers.set(key, tail)
+  try { return await result } finally { if (writers.get(key) === tail) writers.delete(key) }
 }
 
 async function transact<T>(path: string, operation: () => Promise<T>): Promise<T> {
   await mkdir(dirname(path), { recursive: true })
-  const lock = new DatabaseSync(`${path}.lock.sqlite`)
   const deadline = performance.now() + 5000
+  let lock: DatabaseSync | undefined
   try {
     for (;;) {
-      try { lock.exec('BEGIN EXCLUSIVE'); break } catch (error) {
-        if (!(error instanceof Error && 'errcode' in error && error.errcode === 5)) throw error
+      try {
+        lock ??= new DatabaseSync(`${path}.lock.sqlite`)
+        lock.exec('BEGIN EXCLUSIVE')
+        break
+      } catch (error) {
+        if (!isSqliteBusy(error)) throw error
         if (performance.now() >= deadline) throw new Error('Pairing storage is busy.')
-        await new Promise(resolve => setTimeout(resolve, 25))
+        await new Promise(resolveDelay => setTimeout(resolveDelay, 25))
       }
     }
     return await operation()
-  } finally { lock.close() }
+  } finally { lock?.close() }
 }
 
 export async function writePairDocument(path: string, document: unknown): Promise<void> {
@@ -39,9 +46,9 @@ export async function writePairDocument(path: string, document: unknown): Promis
     const deadline = performance.now() + 500
     for (;;) {
       try { await rename(temporary, path); break } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code ?? ''
+        const code = errnoCode(error) ?? ''
         if (process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(code) || performance.now() >= deadline) throw error
-        await new Promise(resolve => setTimeout(resolve, 25))
+        await new Promise(resolveDelay => setTimeout(resolveDelay, 25))
       }
     }
   } finally { await rm(temporary, { force: true }) }

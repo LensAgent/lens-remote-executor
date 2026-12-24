@@ -179,3 +179,49 @@ test('Workspace file operations cannot read or replace real Pair controls, alias
   assert.ok(walked.some(file => file.endsWith('pair.json.notes')))
   assert.ok(!walked.some(file => file.endsWith('pair.json') || file.endsWith('record')))
 })
+
+test('ExecutorAccess rejects active records without credentialHash and malformed request_expires_at', async t => {
+  const { access, path, pair } = await fixture(t)
+  await pair()
+  await withPairLock(path, async () => {
+    const doc = JSON.parse(await readFile(path, 'utf8')) as { revision: number; clients: Record<string, unknown>[] }
+    doc.clients = doc.clients.map(record => ({ ...record, credentialHash: null }))
+    doc.revision += 1
+    await writePairDocument(path, doc)
+  })
+  await assert.rejects(access.reload())
+
+  await withPairLock(path, async () => {
+    const doc = JSON.parse(await readFile(path, 'utf8')) as { revision: number; clients: Record<string, unknown>[] }
+    doc.clients = doc.clients.map(record => ({
+      ...record,
+      state: 'pending',
+      isVerified: false,
+      credentialHash: 'a'.repeat(64),
+      request_expires_at: 'not-a-date'
+    }))
+    doc.revision += 1
+    await writePairDocument(path, doc)
+  })
+  await assert.rejects(access.reload())
+})
+
+test('ExecutionGrants.revoke cancels active-grant tracked processes', async t => {
+  const { access, pair, root } = await fixture(t)
+  const principal = await pair()
+  const grants = new ExecutionGrants(access, (_principal, roots) => Promise.resolve(roots))
+  t.after(() => grants.close())
+  grants.revoke(principal, 'proc-scope', 1)
+  const installed = await grants.install(principal, {
+    scope_id: 'proc-scope', scope_epoch: 1, core_boot_id: 'core-boot', executor_boot_id: grants.bootId,
+    run_id: 'run-p', project_id: 'proj-p', task_id: 'task-p', workspace_id: 'ws-p', workspace_paths: [root],
+    allowed_actions: ['RunCommand'], ttl_ms: 20000
+  })
+  const grant = grants.get(principal, String(installed.grant_id))
+  const procController = new AbortController()
+  const release = grants.trackProcess(grant, procController)
+  const revoked = grants.revoke(principal, 'proc-scope', 2)
+  assert.equal(revoked.cancelled_operations, 1)
+  assert.equal(procController.signal.aborted, true)
+  release()
+})

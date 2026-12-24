@@ -37,11 +37,12 @@ export function literalEdits(path: string, source: string, edits: readonly FileE
     if (match_count === 0) fileError('EDIT_NOT_FOUND', path, 'old_string was not found.', { edit_index, match_count })
     if (!edit.replace_all && match_count !== 1) {
       fileError('EDIT_AMBIGUOUS', path, `old_string matches ${match_count} locations; include more context.`, {
-        edit_index, match_count, candidates: positions.map(at => ({ line: view.slice(0, at).split('\n').length, snippet: view.slice(at, at + 256) }))
+        edit_index, match_count, candidates: candidateLines(view, positions)
       })
     }
-    // Bound replace_all before constructing the output, even for a one-character needle.
-    checkTextSize(path, Buffer.byteLength(view) + match_count * (Buffer.byteLength(newText) - Buffer.byteLength(oldText)))
+    // Bound replace_all before constructing the output, accounting for worst-case CRLF expansion.
+    const worstNewBytes = updated.includes('\r\n') ? Buffer.byteLength(newText.replaceAll('\n', '\r\n')) : Buffer.byteLength(newText)
+    checkTextSize(path, Buffer.byteLength(updated) + match_count * Math.max(0, worstNewBytes - Buffer.byteLength(oldText)))
     if (view === updated || (!oldText.includes('\n') && !oldText.includes('\r') && !newText.includes('\n'))) {
       const replacement = updated.includes('\n') ? newText : edit.new_string
       updated = updated.replaceAll(oldText, () => replacement)
@@ -52,6 +53,24 @@ export function literalEdits(path: string, source: string, edits: readonly FileE
     checkTextSize(path, Buffer.byteLength(updated))
   }
   return updated
+}
+
+/** Single forward pass over sorted offsets to compute 1-based line numbers without slicing whole text. */
+function candidateLines(view: string, positions: readonly number[]): readonly { readonly line: number; readonly snippet: string }[] {
+  const result: { line: number; snippet: string }[] = []
+  let line = 1
+  let cursor = 0
+  for (const at of positions) {
+    while (cursor < at) {
+      const next = view.indexOf('\n', cursor)
+      if (next === -1 || next >= at) break
+      line++
+      cursor = next + 1
+    }
+    cursor = at
+    result.push({ line, snippet: view.slice(at, at + 256) })
+  }
+  return result
 }
 
 // Map forward-only matches back to the original text, leaving unrelated mixed endings intact.
@@ -66,7 +85,7 @@ function replaceWithOriginalEndings(source: string, view: string, oldText: strin
     return offset + skipped
   }
   const crlfText = newText.replaceAll('\n', '\r\n')
-  let result = ''
+  const chunks: string[] = []
   let previous = 0
   let newline = -1
   let replacement = newText
@@ -78,8 +97,9 @@ function replaceWithOriginalEndings(source: string, view: string, oldText: strin
       replacement = source[nearby - 1] === '\r' ? crlfText : newText
       if (newline < 0) newline = source.length
     }
-    result += source.slice(previous, start) + replacement
+    chunks.push(source.slice(previous, start), replacement)
     previous = originalOffset(at + oldText.length)
   }
-  return result + source.slice(previous)
+  chunks.push(source.slice(previous))
+  return chunks.join('')
 }

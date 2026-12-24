@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import type { Writable } from 'node:stream'
 import type { ExecutionGrant } from '../execution-grants.js'
+import { errnoCode } from '../path-utils.js'
 import { RequestError } from '../request-error.js'
 import { TerminalLog } from './terminal-log.js'
 import { dimensions, terminalInput } from './terminal-input.js'
@@ -12,16 +13,15 @@ type Info = { launch_call_id: string; command: string; command_truncated: boolea
   cwd: string; execution_limit_ms: number; output_limit_bytes: number }
 type State = 'running' | 'input' | 'ready' | 'idle' | 'exited'
 
-function scope(grant: ExecutionGrant): string {
-  // Each device uses its own grant to access the same Core and workspace.
-  return JSON.stringify([grant.owner, grant.ownerEpoch,
-    grant.projectId, grant.taskId, grant.agentId, grant.workspaceId, grant.roots])
-}
+const MAX_ACTIVE_TERMINALS = 64
+const MAX_TOTAL_TERMINALS = 128
+const RETIRED_DRAIN_MS = 30_000
+const ABANDONED_EXITED_MS = 10 * 60_000
 
 // A blocked read(0, ...) is stronger evidence than silence. procfs is optional,
 // including on Linux. Never classify output punctuation as proof of a prompt.
 function waitingForInput(pid: number): boolean {
-  if (process.platform !== 'linux' || !['x64', 'arm64'].includes(process.arch)) return false
+  if (process.platform !== 'linux' || !['x64', 'arm64'].includes(process.arch) || pid <= 0) return false
   try {
     const path = '/proc/' + String(pid)
     const stat = readFileSync(path + '/stat', 'utf8')
@@ -38,6 +38,7 @@ export class Terminal {
   readonly #waiters = new Set<() => void>()
   readonly #ready = Promise.withResolvers<undefined>()
   readonly #log: TerminalLog
+  readonly #onExited: () => void
   readonly interactive: boolean
   readonly tty: boolean
   #size: ReturnType<typeof dimensions>
@@ -53,11 +54,12 @@ export class Terminal {
   #failed = false
   #closed = false
 
-  constructor(readonly id: string, readonly details: Info, request: Args) {
+  constructor(readonly id: string, readonly details: Info, request: Args, onExited: () => void = () => undefined) {
     this.tty = request.tty === true
     this.interactive = this.tty || request.stdin_open === true
     this.#size = dimensions(request, true)
     this.#log = new TerminalLog(this.#size.columns, this.#size.rows, details.output_limit_bytes)
+    this.#onExited = onExited
   }
 
   async run(executable: string, args: readonly string[], cwd: string, env: Record<string, string>, signal: AbortSignal): Promise<void> {
@@ -81,6 +83,7 @@ export class Terminal {
       this.#pipe = null
       clearTimeout(this.#idle)
       this.#changed('exited')
+      this.#onExited()
     } catch {
       this.#ready.reject(new RequestError('Could not start the selected Shell.', 'failed_precondition'))
       this.close()
@@ -172,7 +175,7 @@ export class Terminal {
       const wait = Number(request.wait_ms ?? 0)
       if (!Number.isSafeInteger(wait) || wait < 0 || wait > 30000) throw new RequestError('Invalid terminal wait.')
       const offset = Number(request.offset ?? 0), index = Number(request.event_index ?? 0)
-      if (wait && !this.#result && request.revision === this.#revision && offset === this.#log.size && (!index || index === this.#log.count)) {
+      if (wait && !this.#result && request.revision === this.#revision && offset === this.#log.size && ((offset > 0 && !index) || index === this.#log.count)) {
         await this.#wait(signal, wait)
         signal.throwIfAborted()
       }
@@ -195,7 +198,13 @@ export class Terminal {
     try {
       if (request.action === 'resize') {
         const { columns, rows } = dimensions(request)
-        this.#pty?.resize(columns, rows)
+        if (this.#pty) {
+          try { this.#pty.resize(columns, rows) }
+          catch (error) {
+            if (error instanceof RequestError) throw error
+            throw new RequestError('Terminal is closed.', 'failed_precondition')
+          }
+        }
         this.#log.resize(columns, rows)
         this.#size = { columns, rows }
         this.#activity()
@@ -204,11 +213,20 @@ export class Terminal {
           throw new RequestError('Invalid terminal action.')
         }
         if (this.#pty) {
-          this.#pty.interact(request)
+          try { this.#pty.interact(request) }
+          catch (error) {
+            if (error instanceof RequestError) throw error
+            throw new RequestError('Terminal is closed.', 'failed_precondition')
+          }
           this.#activity()
         } else if (request.action === 'interrupt') {
           if (process.platform === 'win32') throw new RequestError('Interrupt requires a PTY on Windows. Use kill for a pipe.', 'failed_precondition')
-          process.kill(-this.#pid, 'SIGINT')
+          if (this.#pid <= 0) throw new RequestError('Terminal is closed.', 'failed_precondition')
+          try { process.kill(-this.#pid, 'SIGINT') }
+          catch (error) {
+            if (errnoCode(error) === 'ESRCH') throw new RequestError('Terminal is closed.', 'failed_precondition')
+            throw error
+          }
         } else {
           const stdin = this.#pipe
           if (!stdin?.writable) throw new RequestError('Terminal input is closed.', 'failed_precondition')
@@ -217,7 +235,7 @@ export class Terminal {
           else {
             const data = terminalInput(request, false, false)
             this.#activity()
-            await new Promise<void>((resolve, reject) => stdin.write(data, error => error ? reject(error) : resolve()))
+            await writeStdin(stdin, data, signal)
           }
         }
       }
@@ -226,45 +244,119 @@ export class Terminal {
   }
 }
 
+function writeStdin(stdin: Writable, data: string, signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted()
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => {
+      cleanup()
+      reject(signal.reason instanceof Error ? signal.reason : new Error('RPC cancelled.'))
+    }
+    const cleanup = (): void => {
+      signal.removeEventListener('abort', onAbort)
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    stdin.write(data, error => {
+      cleanup()
+      if (!error) { resolve(); return }
+      const code = errnoCode(error)
+      if (code === 'EPIPE' || code === 'ERR_STREAM_DESTROYED' || code === 'ERR_STREAM_WRITE_AFTER_END') {
+        reject(new RequestError('Terminal input is closed.', 'failed_precondition'))
+        return
+      }
+      reject(error)
+    })
+  })
+}
+
+interface ManagedTerminal {
+  scope: string
+  full: boolean
+  terminal: Terminal
+  retired?: NodeJS.Timeout | undefined
+  abandoned?: NodeJS.Timeout | undefined
+  owner: string
+  scopeId: string
+  scopeEpoch: number
+}
+
 export class TerminalManager {
-  readonly #items = new Map<string, {
-    scope: string; full: boolean; terminal: Terminal; retired?: NodeJS.Timeout
-    owner: string; scopeId: string; scopeEpoch: number
-  }>()
+  readonly #items = new Map<string, ManagedTerminal>()
 
   create(id: string, grant: ExecutionGrant, details: Info, request: Args): Terminal {
-    if (!/^terminal_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(id) || this.#items.has(id)) throw new RequestError('Invalid or duplicate terminal ID.')
-    if ([...this.#items.values()].filter(item => !item.retired).length >= 64) throw new RequestError('Terminal capacity reached.', 'resource_exhausted')
-    const terminal = new Terminal(id, details, request)
-    this.#items.set(id, { scope: scope(grant), full: grant.fullAccess, terminal,
-      owner: grant.owner, scopeId: grant.scopeId, scopeEpoch: grant.scopeEpoch })
+    if (!/^terminal_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(id) || this.#items.has(id)) {
+      throw new RequestError('Invalid or duplicate terminal ID.')
+    }
+    if (this.#items.size >= MAX_TOTAL_TERMINALS) {
+      throw new RequestError('Terminal capacity reached.', 'resource_exhausted')
+    }
+    let active = 0
+    for (const item of this.#items.values()) if (!item.retired) active++
+    if (active >= MAX_ACTIVE_TERMINALS) {
+      throw new RequestError('Terminal capacity reached.', 'resource_exhausted')
+    }
+    const entry: ManagedTerminal = {
+      scope: grant.terminalScopeKey,
+      full: grant.fullAccess,
+      terminal: undefined as unknown as Terminal,
+      owner: grant.owner,
+      scopeId: grant.scopeId,
+      scopeEpoch: grant.scopeEpoch
+    }
+    const terminal = new Terminal(id, details, request, () => {
+      if (entry.retired !== undefined || terminal.closed) return
+      entry.abandoned = setTimeout(() => {
+        terminal.close()
+        this.forgetClosed(terminal)
+      }, ABANDONED_EXITED_MS).unref()
+    })
+    entry.terminal = terminal
+    this.#items.set(id, entry)
     return terminal
+  }
+
+  discard(terminal: Terminal): void {
+    const item = this.#items.get(terminal.id)
+    if (item?.terminal !== terminal) return
+    clearTimeout(item.retired)
+    clearTimeout(item.abandoned)
+    terminal.close()
+    this.#items.delete(terminal.id)
   }
 
   async control(id: string, grant: ExecutionGrant, request: Args, signal: AbortSignal) {
     const item = this.#items.get(id)
-    if (!item || item.scope !== scope(grant) || (item.full && !grant.fullAccess)) {
+    if (!item || item.scope !== grant.terminalScopeKey || (item.full && !grant.fullAccess)) {
       throw new RequestError('Terminal unavailable.', 'failed_precondition')
     }
+    item.abandoned?.refresh()
     const response = await item.terminal.control(request, signal)
     if (!item.retired && request.action === 'release') {
-      // Stop advertising an archived terminal immediately, allowing already
-      // dispatched concurrent readers a final RPC deadline to finish.
+      clearTimeout(item.abandoned)
+      item.abandoned = undefined
+      // Fixed, non-renewable drain window so concurrent readers finish without allowing
+      // callers to extend retired terminals past capacity limits indefinitely.
       item.retired = setTimeout(() => {
         item.terminal.close()
         this.forgetClosed(item.terminal)
-      }, 30000).unref()
-    } else item.retired?.refresh()
+      }, RETIRED_DRAIN_MS).unref()
+    }
     return response
   }
 
   forgetClosed(terminal: Terminal) {
-    if (terminal.closed && this.#items.get(terminal.id)?.terminal === terminal) this.#items.delete(terminal.id)
+    const item = this.#items.get(terminal.id)
+    if (terminal.closed && item?.terminal === terminal) {
+      clearTimeout(item.retired)
+      clearTimeout(item.abandoned)
+      this.#items.delete(terminal.id)
+    }
   }
 
   list(grant: ExecutionGrant) {
-    const owner = scope(grant)
-    return [...this.#items.values()].filter(item => !item.retired && item.scope === owner && (!item.full || grant.fullAccess)).map(item => item.terminal.describe())
+    const owner = grant.terminalScopeKey
+    return [...this.#items.values()]
+      .filter(item => !item.retired && item.scope === owner && (!item.full || grant.fullAccess))
+      .map(item => item.terminal.describe())
   }
 
   // Revoking the launch grant's scope also retires any remaining spools.
@@ -273,6 +365,7 @@ export class TerminalManager {
       if (owner !== undefined && item.owner !== owner) continue
       if (scopeId !== undefined && (item.scopeId !== scopeId || item.scopeEpoch >= Number(epoch))) continue
       clearTimeout(item.retired)
+      clearTimeout(item.abandoned)
       item.terminal.close()
       this.#items.delete(id)
     }

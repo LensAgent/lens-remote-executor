@@ -2,8 +2,12 @@ import { randomUUID } from 'node:crypto'
 import { closeSync, openSync, readSync, unlinkSync, writeSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { commandPageBytes } from './limits.js'
+import { commandPageBytes, maximumCommandOutputBytes } from './limits.js'
 import { RequestError } from '../request-error.js'
+
+const MAX_READ_RANGES = 4096
+const MAX_SPOOL_EVENTS = 1_048_576
+const MIN_PHYSICAL_SPOOL_BYTES = 64 * 1024 * 1024
 
 // An unlinked spool survives RPC disconnects and disappears when its last handle closes.
 function spool(): number {
@@ -43,23 +47,35 @@ const recordBytes = 16
 // Event metadata is disk-backed too. A terminal emitting many tiny writes must
 // not allocate a JS object per event for the lifetime of a long-running job.
 export class TerminalLog {
-  readonly #data = spool()
-  readonly #index: number
+  #data = spool()
+  #index = -1
   readonly #read: { start: number; end: number }[] = []
+  readonly #maxSpoolBytes: number
   #acknowledged = 0
   count = 0
   size = 0
 
   constructor(columns: number, rows: number, readonly windowBytes: number) {
+    this.#maxSpoolBytes = Math.min(maximumCommandOutputBytes, Math.max(windowBytes * 4, MIN_PHYSICAL_SPOOL_BYTES))
     try { this.#index = spool() }
-    catch (error) { closeSync(this.#data); throw error }
+    catch (error) { this.close(); throw error }
     try { this.resize(columns, rows) }
     catch (error) { this.close(); throw error }
   }
 
   close(): void {
-    closeSync(this.#data)
-    closeSync(this.#index)
+    const dataFd = this.#data
+    const indexFd = this.#index
+    this.#data = -1
+    this.#index = -1
+    let firstError: Error | undefined
+    if (dataFd >= 0) {
+      try { closeSync(dataFd) } catch (error) { firstError ??= error instanceof Error ? error : new Error(String(error)) }
+    }
+    if (indexFd >= 0) {
+      try { closeSync(indexFd) } catch (error) { firstError ??= error instanceof Error ? error : new Error(String(error)) }
+    }
+    if (firstError !== undefined) throw firstError
   }
 
   // Only materialize the live tail on demand. Advancing its lower bound must
@@ -86,20 +102,33 @@ export class TerminalLog {
       throw new RequestError('Invalid terminal byte range.')
     }
     if (start === end) return
-    let first = 0
-    while ((this.#read[first]?.end ?? Infinity) < start) first++
-    let next = first
-    for (let range = this.#read[next]; range && range.start <= end; range = this.#read[++next]) {
-      this.#acknowledged -= range.end - range.start
-      start = Math.min(start, range.start)
-      end = Math.max(end, range.end)
+    let lo = 0, hi = this.#read.length
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      if ((this.#read[mid]?.end ?? Infinity) < start) lo = mid + 1
+      else hi = mid
     }
-    this.#read.splice(first, next - first, { start, end })
-    this.#acknowledged += end - start
+    const first = lo
+    let next = first
+    let mergedStart = start
+    let mergedEnd = end
+    let removed = 0
+    for (let range = this.#read[next]; range && range.start <= mergedEnd; range = this.#read[++next]) {
+      removed += range.end - range.start
+      mergedStart = Math.min(mergedStart, range.start)
+      mergedEnd = Math.max(mergedEnd, range.end)
+    }
+    if (next === first && this.#read.length >= MAX_READ_RANGES) {
+      throw new RequestError('Too many disjoint terminal read ranges.', 'resource_exhausted')
+    }
+    this.#acknowledged -= removed
+    this.#read.splice(first, next - first, { start: mergedStart, end: mergedEnd })
+    this.#acknowledged += mergedEnd - mergedStart
   }
 
   #record(source: Source, length: number, columns = 0, rows = 0): void {
-    const record = Buffer.alloc(recordBytes)
+    if (this.count >= MAX_SPOOL_EVENTS) throw new Error('Terminal spool event limit exceeded.')
+    const record = Buffer.allocUnsafe(recordBytes)
     record.writeDoubleLE(this.size)
     record.writeUInt32LE(length, 8)
     record.writeUInt32LE((sources.indexOf(source) << 24) | (columns << 12) | rows, 12)
@@ -113,6 +142,10 @@ export class TerminalLog {
   }
 
   append(source: Exclude<Source, 'resize'>, data: Buffer): void {
+    if (data.length === 0) return
+    if (this.size + data.length > this.#maxSpoolBytes) {
+      throw new Error('Terminal spool byte limit exceeded.')
+    }
     write(this.#data, this.size, data)
     for (let i = 0; i < data.length; i += commandPageBytes) {
       this.#record(source, Math.min(commandPageBytes, data.length - i))
@@ -122,7 +155,7 @@ export class TerminalLog {
   #locate(offset: number): number {
     let lo = 0, hi = this.count
     while (lo < hi) {
-      const mid = Math.floor((lo + hi) / 2)
+      const mid = (lo + hi) >>> 1
       const record = read(this.#index, mid * recordBytes, recordBytes)
       const start = record.readDoubleLE()
       if (start < offset && start + record.readUInt32LE(8) <= offset) lo = mid + 1

@@ -3,22 +3,27 @@ import { fileError } from './file-edits.js'
 import { applyHunks, parsePatch } from './file-patch.js'
 import { readEditableFile, writeAtomic, type WorkspaceFiles } from './filesystem.js'
 import type { FileHistory, PendingChange, ReplyValue } from './history.js'
+import { isMissing } from './path-utils.js'
 import { RequestError } from './request-error.js'
 
 export async function executePatch(files: WorkspaceFiles, history: FileHistory, roots: readonly string[], full: boolean,
   workspace: string, call: string, digest: string, patch: string, authorize: () => void): Promise<ReplyValue> {
   const canonical = (path: string) => files.canonical(roots, path, full)
-  return history.once(workspace, call, digest, async () => {
+  const rollbackFiles = files.withoutAuthorizationCheck()
+  const rollbackCanonical = (path: string) => rollbackFiles.canonical(roots, path, full)
+  return history.once(workspace, call, async () => {
     const replay = await history.replay(workspace, call, digest, canonical)
     if (replay) return replay
     const sections = parsePatch(patch)
+    const validatedRoots = await files.resolveRoots(roots, full)
     const targets = new Map<string, string>()
     for (const section of sections) {
       for (const path of [section.path, section.moveTo].filter(Boolean)) {
         authorize()
         if (targets.has(path)) fileError('PATCH_OVERLAP', path, 'Each path may occur in only one file section.')
-        const target = await canonical(path)
-        if ((section.operation === 'delete' || section.operation === 'move') && (await lstat(await files.target(roots, path, full)).catch(missing))?.isSymbolicLink()) {
+        const target = await files.canonicalInRoots(validatedRoots, path, full)
+        if ((section.operation === 'delete' || section.operation === 'move')
+          && (await lstat(await files.targetInRoots(validatedRoots, path, full)).catch(ignoreMissing))?.isSymbolicLink()) {
           fileError('PATCH_INVALID', path, 'Cannot delete or move a symbolic link.')
         }
         targets.set(path, target)
@@ -34,7 +39,7 @@ export async function executePatch(files: WorkspaceFiles, history: FileHistory, 
         const source = targets.get(path) as string
         const target = targets.get(moveTo || path) as string
         if (operation === 'add' || moveTo) {
-          if (await lstat(target).catch(missing)) fileError('FILE_ALREADY_EXISTS', moveTo || path, 'Patch destination already exists.')
+          if (await lstat(target).catch(ignoreMissing)) fileError('FILE_ALREADY_EXISTS', moveTo || path, 'Patch destination already exists.')
         }
         const previous = operation === 'add' ? null : await readEditableFile(source, path)
         const before = previous?.bytes ?? null
@@ -45,9 +50,9 @@ export async function executePatch(files: WorkspaceFiles, history: FileHistory, 
         receipts.push({ path, operation, move_to: moveTo, changed, units_applied: hunks.length || 1,
           bytes_written: changed && after ? after.byteLength : 0 })
         if (moveTo) {
-          changes.push({ absolutePath: target, rootPath: await files.root(roots, target, full), before: null, after })
+          changes.push({ absolutePath: target, rootPath: files.rootInRoots(validatedRoots, target), before: null, after })
         }
-        changes.push({ absolutePath: source, rootPath: await files.root(roots, source, full), before, after: moveTo ? null : after })
+        changes.push({ absolutePath: source, rootPath: files.rootInRoots(validatedRoots, source), before, after: moveTo ? null : after })
       }
       const reply = { changed: receipts.some(entry => entry.changed), files: receipts }
       authorize()
@@ -60,11 +65,12 @@ export async function executePatch(files: WorkspaceFiles, history: FileHistory, 
           applied.push(change)
         }
       } catch (error) {
-        // Roll back only our own postimages. A conflicting external change leaves
-        // the record PREPARED so history can reconcile it instead of guessing.
+        // Roll back only our own postimages. Use boundary validation without re-throwing on the
+        // cancelled RPC signal or expired grant so an interrupted multi-file patch can still undo
+        // files it already wrote; a conflicting external change leaves the record PREPARED.
         let incomplete = false
         for (const change of applied.reverse()) {
-          try { await publish(change.absolutePath, change.after, change.before, canonical, authorize) }
+          try { await publish(change.absolutePath, change.after, change.before, rollbackCanonical, () => undefined) }
           catch { incomplete = true }
         }
         if (incomplete) throw new RequestError('Partial patch. Inspect Call history before retrying.', 'failed_precondition')
@@ -77,8 +83,8 @@ export async function executePatch(files: WorkspaceFiles, history: FileHistory, 
   })
 }
 
-function missing(error: unknown): undefined {
-  if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return undefined
+function ignoreMissing(error: unknown): undefined {
+  if (isMissing(error)) return undefined
   throw error
 }
 

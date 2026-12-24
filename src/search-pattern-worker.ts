@@ -1,7 +1,7 @@
 import { parentPort } from 'node:worker_threads'
 import type { MatchRequest, SearchOptions, SearchResult } from './search-worker.js'
 
-// One Worker serves one search, receiving ordered UTF-8 pages for one file at a time.
+// One Worker serves one search, receiving compiled path filters once and ordered UTF-8 pages per file.
 class FileSearch {
   readonly options: SearchOptions
   readonly result: SearchResult = { hits: 0, rows: [], bytes: 0 }
@@ -27,7 +27,11 @@ class FileSearch {
     const selected = (column >= 0) !== invert
     this.line++
     if (selected) {
-      if (mode !== 'content') { this.result.hits++; return }
+      if (mode !== 'content') {
+        this.result.hits++
+        if (!limit) this.result.reason = 'max_results'
+        return
+      }
       if (this.result.hits === limit) { this.result.reason = 'max_results'; return }
       for (const prior of this.previous) {
         this.append({ path, ...prior, context: true })
@@ -54,7 +58,7 @@ class FileSearch {
       // Arbitrary multiline expressions can depend on the final byte. Ordinary searches
       // only retain an incomplete line and the requested leading context between pages.
       if (last || !pattern.multiline) {
-        const source = this.carry
+        const source = pattern.multiline ? this.carry.replaceAll('\r\n', '\n') : this.carry
         const spans = pattern.multiline ? source.matchAll(pattern) : null
         let span = spans?.next().value
         let start = 0
@@ -66,7 +70,9 @@ class FileSearch {
           let column = -1
           if (spans) {
             while (span && span.index + Math.max(1, span[0].length) <= start) span = spans.next().value
-            if (span && span.index <= end) column = Math.max(span.index - start, 0)
+            if (span && (span.index < end || (span.index === end && span[0].length === 0))) {
+              column = Math.max(span.index - start, 0)
+            }
           } else column = line.search(pattern)
           this.visit(line, column)
           start = end + 1
@@ -85,12 +91,33 @@ class FileSearch {
   }
 }
 
+let includePatterns: readonly RegExp[] = []
+let excludePatterns: readonly RegExp[] = []
 let current: FileSearch | undefined
+
 parentPort?.on('message', (request: MatchRequest) => {
-  if (request.kind === 'path') {
-    const { include, exclude, path } = request
-    const selected = (!include.length || include.some(pattern => pattern.test(path))) && !exclude.some(pattern => pattern.test(path))
-    parentPort?.postMessage({ hits: Number(selected), rows: [], bytes: 0 })
+  if (request.kind === 'init') {
+    includePatterns = request.include
+    excludePatterns = request.exclude
+    current = undefined
+    parentPort?.postMessage({ hits: 0, rows: [], bytes: 0 })
+    return
+  }
+  if (request.kind === 'reset') {
+    current = undefined
+    parentPort?.postMessage({ hits: 0, rows: [], bytes: 0 })
+    return
+  }
+  if (request.kind === 'paths') {
+    const matchedIndices: number[] = []
+    for (let i = 0; i < request.paths.length; i++) {
+      const candidate = request.paths[i]
+      if (candidate === undefined) continue
+      const selected = (!includePatterns.length || includePatterns.some(pattern => pattern.test(candidate)))
+        && !excludePatterns.some(pattern => pattern.test(candidate))
+      if (selected) matchedIndices.push(i)
+    }
+    parentPort?.postMessage({ hits: matchedIndices.length, matchedIndices, rows: [], bytes: 0 })
     return
   }
   if (request.first) current = new FileSearch(request.options)

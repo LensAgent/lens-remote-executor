@@ -20,10 +20,19 @@ const named = new Map(Object.entries({
   f9: '20~', f10: '21~', f11: '23~', f12: '24~'
 }))
 
-function keySequence(name: string, application: boolean): string {
+function parseKeySpec(name: string): { readonly flags: readonly string[]; readonly key: string } {
+  if (name === '+') return { flags: [], key: '+' }
+  if (name.endsWith('++') && name.length > 2) {
+    const prefix = name.slice(0, -2)
+    return { flags: prefix.split('+').map(v => v.toLowerCase()), key: '+' }
+  }
   const parts = name.split('+')
   const key = parts.pop() ?? ''
-  const flags = parts.map(value => value.toLowerCase())
+  return { flags: parts.map(value => value.toLowerCase()), key }
+}
+
+function keySequence(name: string, application: boolean): string {
+  const { flags, key } = parseKeySpec(name)
   if (flags.some(flag => !['ctrl', 'alt', 'shift'].includes(flag))) throw new RequestError('Unsupported key modifier.')
   const ctrl = flags.includes('ctrl'), alt = flags.includes('alt'), shift = flags.includes('shift')
   const code = named.get(key.toLowerCase())

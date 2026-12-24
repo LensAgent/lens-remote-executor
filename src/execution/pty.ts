@@ -26,7 +26,7 @@ export function startPty(executable: string, args: readonly string[], cwd: strin
     env: { ...processEnvironment(env), TERM: 'xterm-256color', COLORTERM: 'truecolor' }
   })
   const screen = new xterm.Terminal({ cols: columns, rows, scrollback: 0, allowProposedApi: true })
-  let sgr = false, cancelled = false, timedOut = false, closed = false
+  let sgr = false, cancelled = false, timedOut = false, stopping = false, closed = false
   const completion = Promise.withResolvers<Exit>()
   for (const final of ['h', 'l']) {
     screen.parser.registerCsiHandler({ prefix: '?', final }, params => {
@@ -41,38 +41,67 @@ export function startPty(executable: string, args: readonly string[], cwd: strin
   })
   screen.onData(data => { if (!closed) child.write(data) })
   child.onData(data => {
-    const chunk = Buffer.from(data)
+    const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data)
     onOutput(chunk)
     // Backpressure keeps the terminal parser's asynchronous write queue bounded.
     child.pause()
     screen.write(chunk, () => { if (!closed) child.resume() })
   })
   function stop() {
-    if (closed || cancelled || timedOut) return
+    if (closed || stopping) return
+    stopping = true
     if (process.platform === 'win32') {
-      void taskkill(child.pid)
+      void taskkill(child.pid).finally(() => {
+        if (!closed) {
+          try { child.kill() } catch { /* already exited */ }
+        }
+      })
     } else {
-      try { process.kill(-child.pid, 'SIGKILL') } catch { child.kill('SIGKILL') }
+      try { process.kill(-child.pid, 'SIGKILL') } catch { try { child.kill('SIGKILL') } catch { /* already exited */ } }
     }
   }
-  function cancel() { stop(); cancelled = true }
+  let timer: NodeJS.Timeout | undefined
+  function cancel() {
+    if (closed || timedOut || cancelled) return
+    cancelled = true
+    if (timer !== undefined) clearTimeout(timer)
+    stop()
+  }
   signal.addEventListener('abort', cancel, { once: true })
-  const timer = setTimeout(() => { stop(); timedOut = true }, timeout)
+  if (signal.aborted) cancel()
+  else {
+    timer = setTimeout(() => {
+      if (closed || cancelled || timedOut) return
+      timedOut = true
+      stop()
+    }, timeout)
+  }
   child.onExit(result => {
     closed = true
-    // node-pty 1.1 leaves the Windows drain worker alive on natural exit.
-    // Calling kill() here would also send task termination to a recycled PID.
-    if (process.platform === 'win32') {
-      const { _agent } = child as unknown as { _agent: { _conoutSocketWorker: { dispose(): void }; inSocket: { destroy(): void } } }
-      _agent._conoutSocketWorker.dispose()
-      _agent.inSocket.destroy()
-    }
-    clearTimeout(timer)
+    if (timer !== undefined) clearTimeout(timer)
     signal.removeEventListener('abort', cancel)
-    screen.dispose()
-    const name = result.signal ? Object.entries(constants.signals).find(([, code]) => code === result.signal)?.[0] : undefined
-    completion.resolve({ exitCode: result.exitCode, signal: name ?? null, durationMs: performance.now() - started,
-      cancelled, timedOut, startError: null })
+    try {
+      // node-pty 1.1 leaves the Windows drain worker alive on natural exit.
+      // Calling kill() here would also send task termination to a recycled PID.
+      if (process.platform === 'win32') {
+        const agent = (child as unknown as { _agent?: { _conoutSocketWorker?: { dispose(): void }; inSocket?: { destroy(): void } } })._agent
+        agent?._conoutSocketWorker?.dispose()
+        agent?.inSocket?.destroy()
+      }
+    } catch {
+      /* Ignore backend teardown differences across node-pty builds. */
+    } finally {
+      try { screen.dispose() } catch { /* ignore */ }
+      const name = result.signal ? Object.entries(constants.signals).find(([, code]) => code === result.signal)?.[0] : undefined
+      completion.resolve({
+        exitCode: result.exitCode,
+        signal: name ?? null,
+        durationMs: performance.now() - started,
+        cancelled,
+        timedOut,
+        startError: null
+      })
+    }
   })
   return {
     pid: child.pid, completed: completion.promise, cancel,

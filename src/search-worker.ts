@@ -15,22 +15,30 @@ export interface SearchOptions {
 }
 
 export type MatchRequest =
-  | { kind: 'path'; include: RegExp[]; exclude: RegExp[]; path: string }
+  | { kind: 'init'; include: readonly RegExp[]; exclude: readonly RegExp[] }
+  | { kind: 'paths'; paths: readonly string[] }
   | { kind: 'content'; options: SearchOptions; first: boolean; last: boolean; text: string }
+  | { kind: 'reset' }
 
 export interface SearchResult {
   hits: number
+  matchedIndices?: readonly number[]
   rows: { path: string; line?: number; column?: number; text?: string; context?: boolean; count?: number }[]
   bytes: number
   reason?: 'max_results' | 'output_bytes'
 }
+
 export type Match = (request: MatchRequest) => Promise<SearchResult>
 
 let active = 0
+
 export async function runSearch<T>(signal: AbortSignal, search: (match: Match) => Promise<T>): Promise<T> {
   signal.throwIfAborted()
   if (active >= 8) throw new RequestError('Search workers are busy.', 'failed_precondition')
-  const worker = new Worker(new URL(import.meta.url.endsWith('.ts') ? './search-pattern-worker.ts' : './search-pattern-worker.js', import.meta.url), { execArgv: [], resourceLimits: { maxOldGenerationSizeMb: 128 } })
+  const worker = new Worker(
+    new URL(import.meta.url.endsWith('.ts') ? './search-pattern-worker.ts' : './search-pattern-worker.js', import.meta.url),
+    { execArgv: [], resourceLimits: { maxOldGenerationSizeMb: 128 } }
+  )
   active++
   const lifetime = new AbortController()
   worker.on('error', (error) => lifetime.abort(error))

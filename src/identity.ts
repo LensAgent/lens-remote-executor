@@ -57,10 +57,10 @@ function protocols(value: unknown): Readonly<Record<string, number>> {
   const entries = object(value, 'package.json "lens.protocols"')
   const result: Record<string, number> = {}
   for (const [name, version] of Object.entries(entries)) {
-    if (typeof version !== 'number' || !Number.isInteger(version)) {
+    if (!Number.isInteger(version)) {
       throw new Error(`Protocol version "${name}" in ${manifestPath} must be an integer.`)
     }
-    result[name] = version
+    result[name] = version as number
   }
   return result
 }

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { lstatSync, renameSync, type BigIntStats } from 'node:fs'
 import { lstat, open, unlink, type FileHandle } from 'node:fs/promises'
+import { isMissing } from './path-utils.js'
 
 export interface Replacement {
   readonly path: string
@@ -13,7 +14,7 @@ export async function unchanged(replacement: Replacement): Promise<boolean> {
   if (!replacement.current()) return false
   let actual: BigIntStats
   try { actual = await lstat(replacement.path, { bigint: true }) }
-  catch (error) { if (missing(error)) return false; throw error }
+  catch (error) { if (isMissing(error)) return false; throw error }
   return replacement.current() && matches(actual, replacement.expected)
 }
 
@@ -28,7 +29,7 @@ export function publishReplacement(replacement: Replacement): boolean {
   if (!replacement.current()) return false
   let actual: BigIntStats
   try { actual = lstatSync(replacement.path, { bigint: true }) }
-  catch (error) { if (missing(error)) return false; throw error }
+  catch (error) { if (isMissing(error)) return false; throw error }
   if (!matches(actual, replacement.expected) || !replacement.current()) return false
   renameSync(replacement.temporary, replacement.path)
   return true
@@ -42,12 +43,12 @@ export async function rewriteStorageFile(
   publish: (replacement: Replacement) => boolean | Promise<boolean> = publishReplacement
 ): Promise<boolean> {
   if (!current()) return false
-  let input: FileHandle
+  let input: FileHandle | undefined
   try {
     const entry = await lstat(path)
     if (!entry.isFile() || entry.isSymbolicLink()) throw new Error('Storage maintenance requires a regular file.')
     input = await open(path, 'r')
-  } catch (error) { if (missing(error)) return true; throw error }
+  } catch (error) { if (isMissing(error)) return true; throw error }
   const temporary = `${path}.${randomUUID()}.tmp`
   try {
     const expected = await input.stat({ bigint: true })
@@ -57,15 +58,13 @@ export async function rewriteStorageFile(
       changed = await build(input, output)
       if (changed && current()) await output.sync()
     } finally { await output.close() }
-    await input.close()
+    const handle = input
+    input = undefined
+    await handle.close()
     if (!changed) return true
     return current() && await publish({ path, temporary, expected, current })
   } finally {
-    await input.close()
-    await unlink(temporary).catch((error: unknown) => { if (!missing(error)) throw error })
+    await input?.close()
+    await unlink(temporary).catch((error: unknown) => { if (!isMissing(error)) throw error })
   }
-}
-
-function missing(error: unknown): boolean {
-  return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT'
 }

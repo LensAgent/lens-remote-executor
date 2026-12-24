@@ -13,19 +13,20 @@
  */
 export function loopbackPeer(peer: string): boolean {
   // grpc-js reports a peer as `ipv4:127.0.0.1:54321`, `ipv6:[::1]:54321` or `unix:<path>`.
-  const withoutScheme = peer.replace(/^ipv[46]:/u, '')
-  const closing = withoutScheme.indexOf(']')
-  const host = withoutScheme.startsWith('[') && closing > 0
-    ? withoutScheme.slice(1, closing)
-    : withoutScheme.replace(/:\d+$/u, '')
+  let host: string
+  const bracketed = /^(?:ipv6:)?\[([^\]]+)\]:\d+$/u.exec(peer)
+  if (bracketed?.[1] !== undefined) {
+    host = bracketed[1]
+  } else {
+    const plain = /^(?:ipv[46]:)?([^[\]]+):\d+$/u.exec(peer)
+    if (plain?.[1] === undefined) return false
+    host = plain[1]
+  }
   // A dual-stack listener reports an IPv4 peer in mapped form.
   const normalized = host.toLowerCase().replace(/^::ffff:/u, '')
   if (normalized === '::1') return true
-  // Every octet checked, rather than just the `127.` prefix. grpc-js reports addresses and not names, so a host
-  // like `127.0.0.1.example.com` cannot arrive here today -- but this decides who reaches the filesystem and the
-  // shell, and a rule that would accept such a string if it ever could is not one to leave in place.
   const octets = normalized.split('.')
   if (octets.length !== 4) return false
-  if (!octets.every((octet) => /^\d{1,3}$/u.test(octet) && Number(octet) <= 255)) return false
+  if (!octets.every((octet) => /^(?:0|[1-9]\d{0,2})$/u.test(octet) && Number(octet) <= 255)) return false
   return octets[0] === '127'
 }

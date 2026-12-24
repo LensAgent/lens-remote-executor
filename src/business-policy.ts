@@ -1,4 +1,4 @@
-import { relative, isAbsolute } from 'node:path'
+import { containsDirectory } from './path-utils.js'
 
 export class BusinessPolicyError extends Error {
   readonly reasonCode = 'BUSINESS_MODE_RESTRICTION'
@@ -14,9 +14,5 @@ export function enforceBusinessPolicy(method: string, request: Readonly<Record<s
 }
 
 export function pathsOverlap(first: string, second: string): boolean {
-  const contains = (parent: string, child: string): boolean => {
-    const path = relative(parent, child)
-    return path === '' || (!isAbsolute(path) && path !== '..' && !path.startsWith('../') && !path.startsWith('..\\'))
-  }
-  return contains(first, second) || contains(second, first)
+  return containsDirectory(first, second) || containsDirectory(second, first)
 }

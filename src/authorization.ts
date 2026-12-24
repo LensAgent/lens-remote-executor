@@ -1,13 +1,13 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { readFile, realpath } from 'node:fs/promises'
-import { watch, type FSWatcher } from 'node:fs'
-import { basename, dirname } from 'node:path'
+import { readFile } from 'node:fs/promises'
 import * as grpc from '@grpc/grpc-js'
 import { loopbackPeer } from './access-policy.js'
+import { isMissing } from './path-utils.js'
 import { serviceError } from './rpc-errors.js'
 import { withPairLock, writePairDocument } from './pair-lock.js'
+import { WatchedFile } from './watched-file.js'
 
-export const EXECUTOR_PERMISSIONS = ['project.read', 'project.write', 'run.start', 'run.cancel', 'file.read', 'file.write', 'process.execute', 'host.full_access', 'runtime.manage'] as const
+const EXECUTOR_PERMISSIONS = ['project.read', 'project.write', 'run.start', 'run.cancel', 'file.read', 'file.write', 'process.execute', 'host.full_access', 'runtime.manage'] as const
 const DEFAULT_PERMISSIONS = EXECUTOR_PERMISSIONS.filter(permission => permission !== 'host.full_access')
 const tokenPattern = /^[A-Za-z0-9_-]{43}$/u
 const digest = (value: string): string => createHash('sha256').update(value).digest('hex')
@@ -34,9 +34,9 @@ export interface PairRecord {
 }
 interface PairDocument { readonly schema_version: 2; readonly revision: number; readonly clients: readonly PairRecord[] }
 interface Candidate { readonly peer: string; readonly client: ClaimedClient; readonly credentialHash: string; readonly expiresAt: number; readonly autoApprove: boolean; readonly authEpoch: number }
-export interface ClaimedClient { readonly clientId: string; readonly kind: 'native' | 'browser'; readonly mac: string | null; readonly hardwareId: string | null; readonly browserFingerprint: string | null }
+interface ClaimedClient { readonly clientId: string; readonly kind: 'native' | 'browser'; readonly mac: string | null; readonly hardwareId: string | null; readonly browserFingerprint: string | null }
 
-export function claimedClient(metadata: grpc.Metadata): ClaimedClient | null {
+function claimedClient(metadata: grpc.Metadata): ClaimedClient | null {
   const kind = metadataText(metadata, 'x-lens-client-kind')
   const encoded = (value: string): string => Buffer.from(value).toString('base64url')
   if (kind === 'native') {
@@ -54,6 +54,7 @@ export function claimedClient(metadata: grpc.Metadata): ClaimedClient | null {
   }
   return null
 }
+
 export function metadataText(metadata: grpc.Metadata, name: string): string {
   const value = metadata.get(name)[0]
   return typeof value === 'string' ? value : ''
@@ -62,55 +63,60 @@ export function metadataText(metadata: grpc.Metadata, name: string): string {
 export class ExecutorAccess {
   #records = new Map<string, PairRecord>()
   #candidates = new Map<string, Candidate>()
-  #watcher: FSWatcher | undefined
-  #poll: NodeJS.Timeout | undefined
-  #digest = ''
   #available = false
-  #reloadTail: Promise<void> = Promise.resolve()
+  readonly #watched: WatchedFile<PairDocument>
   onRevoked: (clientId: string, forgetScopes?: boolean) => void = () => undefined
 
-  private constructor(readonly path: string) {}
+  private constructor(readonly path: string) {
+    this.#watched = new WatchedFile({
+      path,
+      parse: source => parsePairDocument(source),
+      onUpdate: document => {
+        const next = new Map(document.clients.map(entry => [entry.client_id, entry]))
+        for (const [id, old] of this.#records) {
+          const current = next.get(id)
+          if (old.state === 'active' && (
+            current?.state !== 'active'
+            || !current.isVerified
+            || current.credentialHash !== old.credentialHash
+            || current.auth_epoch !== old.auth_epoch
+            || current.policy_revision !== old.policy_revision
+            || !sameStringList(current.permissions, old.permissions)
+            || !sameStringList(current.project_ids, old.project_ids)
+          )) {
+            this.onRevoked(id, !current || current.state !== 'active' || current.credentialHash !== old.credentialHash)
+          }
+        }
+        this.#records = next
+        this.#available = true
+      },
+      onError: () => {
+        for (const [id, old] of this.#records) {
+          if (old.state === 'active') this.onRevoked(id)
+        }
+        this.#records.clear()
+        this.#available = false
+      }
+    })
+  }
 
   static async load(path: string): Promise<ExecutorAccess> {
     if (process.env.EXECUTOR_AUTO_VERIFY === 'true') throw new Error('EXECUTOR_AUTO_VERIFY is no longer supported; approve a confirmed Pair request.')
     const access = new ExecutorAccess(path)
     await withPairLock(path, async () => {
       try { await readFile(path, 'utf8') }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; await writePairDocument(path, { schema_version: 2, revision: 0, clients: [] }) }
-    })
-    await access.reload()
-    try {
-      access.#watcher = watch(await realpath(dirname(path)), (_event, file) => {
-        if (file === null || file === basename(path)) void access.reload().catch(() => undefined)
-      })
-      access.#watcher.unref()
-    } catch { /* The reconciliation poll remains the fallback when directory watching is unavailable. */ }
-    access.#poll = setInterval(() => { void access.reload().catch(() => undefined) }, 1000)
-    access.#poll.unref()
-    return access
-  }
-  close(): void { this.#watcher?.close(); clearInterval(this.#poll) }
-  reload(): Promise<void> {
-    const operation = this.#reloadTail.then(async () => {
-      try {
-        const source = await readFile(this.path, 'utf8')
-        const hash = digest(source)
-        if (hash === this.#digest && this.#available) return
-        const next = new Map(parsePairDocument(source).clients.map(entry => [entry.client_id, entry]))
-        for (const [id, old] of this.#records) {
-          const current = next.get(id)
-          if (old.state === 'active' && (current?.state !== 'active' || !current.isVerified || current.credentialHash !== old.credentialHash || current.auth_epoch !== old.auth_epoch || current.policy_revision !== old.policy_revision || JSON.stringify(current.permissions) !== JSON.stringify(old.permissions) || JSON.stringify(current.project_ids) !== JSON.stringify(old.project_ids))) this.onRevoked(id, !current || current.state !== 'active' || current.credentialHash !== old.credentialHash)
-        }
-        this.#records = next; this.#digest = hash; this.#available = true
-      } catch (error) {
-        for (const id of this.#records.keys()) this.onRevoked(id)
-        this.#records.clear(); this.#available = false; this.#digest = ''
-        throw error
+      catch (error) {
+        if (!isMissing(error)) throw error
+        await writePairDocument(path, { schema_version: 2, revision: 0, clients: [] })
       }
     })
-    this.#reloadTail = operation.catch(() => undefined)
-    return operation
+    await access.#watched.start()
+    return access
   }
+
+  close(): void { this.#watched.close() }
+  reload(): Promise<void> { return this.#watched.reload() }
+
   authenticate(metadata: grpc.Metadata): PairRecord {
     if (!this.#available) throw serviceError('AUTHORIZATION_UNAVAILABLE', grpc.status.UNAVAILABLE)
     const client = claimedClient(metadata)
@@ -119,25 +125,31 @@ export class ExecutorAccess {
     if (!matches(record.credentialHash, metadataText(metadata, 'x-lens-core-credential'))) throw serviceError('CLIENT_CREDENTIAL_INVALID', grpc.status.UNAUTHENTICATED)
     return record
   }
+
   current(clientId: string, authEpoch: number): PairRecord {
     const record = this.#records.get(clientId)
     if (!this.#available || !record || record.state !== 'active' || !record.isVerified || record.auth_epoch !== authEpoch) throw serviceError('CLIENT_REVOKED', grpc.status.PERMISSION_DENIED)
     return record
   }
+
   start(metadata: grpc.Metadata, peer: string): Readonly<Record<string, unknown>> {
     if (!this.#available) throw serviceError('AUTHORIZATION_UNAVAILABLE', grpc.status.UNAVAILABLE)
     const client = claimedClient(metadata)
     if (!client || client.kind !== 'native') throw serviceError('A native Core identity is required.', grpc.status.INVALID_ARGUMENT)
     const record = this.#records.get(client.clientId)
     if (record && !canPairAgain(record)) throw serviceError(record.state === 'revoked' ? 'CLIENT_REVOKED' : 'CLIENT_RECOVERY_REQUIRED', grpc.status.FAILED_PRECONDITION)
-    for (const [id, candidate] of this.#candidates) if (candidate.expiresAt <= Date.now()) this.#candidates.delete(id)
+    const nowMs = Date.now()
+    for (const [id, candidate] of this.#candidates) if (candidate.expiresAt <= nowMs) this.#candidates.delete(id)
     const address = peer.replace(/:\d+$/u, '')
-    if ([...this.#candidates.values()].filter(candidate => candidate.peer === address).length >= 8) throw serviceError('Too many pairing requests from this peer.', grpc.status.RESOURCE_EXHAUSTED)
+    let peerCount = 0
+    for (const candidate of this.#candidates.values()) if (candidate.peer === address) peerCount++
+    if (peerCount >= 8) throw serviceError('Too many pairing requests from this peer.', grpc.status.RESOURCE_EXHAUSTED)
     if (this.#candidates.size >= 256) throw serviceError('Pair request capacity reached.', grpc.status.RESOURCE_EXHAUSTED)
-    const requestId = randomUUID(), credential = randomBytes(32).toString('base64url'), expiresAt = Date.now() + 300000
+    const requestId = randomUUID(), credential = randomBytes(32).toString('base64url'), expiresAt = nowMs + 300000
     this.#candidates.set(requestId, { peer: address, client, credentialHash: digest(credential), expiresAt, autoApprove: loopbackPeer(peer), authEpoch: record?.auth_epoch ?? 0 })
     return { request_id: requestId, credential, expires_at_ms: expiresAt }
   }
+
   async confirm(metadata: grpc.Metadata, requestId: string): Promise<Readonly<Record<string, unknown>>> {
     const client = claimedClient(metadata)
     if (!client) throw serviceError('A Core identity is required.', grpc.status.INVALID_ARGUMENT)
@@ -158,19 +170,32 @@ export class ExecutorAccess {
         throw serviceError('CLIENT_RECOVERY_REQUIRED', grpc.status.FAILED_PRECONDITION)
       }
       const candidate = this.#candidates.get(requestId)
-      if (!candidate || candidate.client.clientId !== client.clientId || candidate.expiresAt <= Date.now() || candidate.authEpoch !== (current?.auth_epoch ?? 0) || !matches(candidate.credentialHash, token)) throw serviceError('PAIR_REQUEST_INVALID', grpc.status.UNAUTHENTICATED)
-      const clients = document.clients.filter(entry => entry.client_id !== client.clientId && !(expiredPending(entry) && entry.auth_epoch === 0 && entry.policy_revision === 0 && entry.label === null && entry.project_ids.length === 1 && entry.project_ids[0] === '*' && JSON.stringify(entry.permissions) === JSON.stringify(DEFAULT_PERMISSIONS)))
-      if (clients.filter(entry => entry.state === 'pending' && entry.request_expires_at !== null && !expiredPending(entry)).length >= 64 || clients.length >= 4096) throw serviceError('Pair client capacity reached.', grpc.status.RESOURCE_EXHAUSTED)
+      if (!candidate || candidate.client.clientId !== client.clientId || candidate.expiresAt <= Date.now() || candidate.authEpoch !== (current?.auth_epoch ?? 0) || !matches(candidate.credentialHash, token)) {
+        throw serviceError('PAIR_REQUEST_INVALID', grpc.status.UNAUTHENTICATED)
+      }
+      const clients = document.clients.filter(entry => entry.client_id !== client.clientId && !(
+        expiredPending(entry) && entry.auth_epoch === 0 && entry.policy_revision === 0 && entry.label === null
+        && entry.project_ids.length === 1 && entry.project_ids[0] === '*' && sameStringList(entry.permissions, DEFAULT_PERMISSIONS)
+      ))
+      if (clients.filter(entry => entry.state === 'pending' && entry.request_expires_at !== null && !expiredPending(entry)).length >= 64 || clients.length >= 4096) {
+        throw serviceError('Pair client capacity reached.', grpc.status.RESOURCE_EXHAUSTED)
+      }
       const timestamp = new Date().toISOString()
-      const record: PairRecord = { client_id: client.clientId, client_kind: client.kind, mac: client.mac, hardware_id: client.hardwareId, browser_fingerprint: client.browserFingerprint,
-        state: 'pending', isVerified: false, credentialHash: candidate.credentialHash, request_id: requestId, request_expires_at: new Date(candidate.expiresAt).toISOString(), auto_approve: candidate.autoApprove,
-        auth_epoch: current?.auth_epoch ?? 0, policy_revision: current?.policy_revision ?? 0, permissions: current?.permissions ?? [...DEFAULT_PERMISSIONS], project_ids: current?.project_ids ?? ['*'], label: current?.label ?? null, first_seen_at: current?.first_seen_at ?? timestamp, last_seen_at: timestamp }
+      const record: PairRecord = {
+        client_id: client.clientId, client_kind: client.kind, mac: client.mac, hardware_id: client.hardwareId, browser_fingerprint: client.browserFingerprint,
+        state: 'pending', isVerified: false, credentialHash: candidate.credentialHash, request_id: requestId,
+        request_expires_at: new Date(candidate.expiresAt).toISOString(), auto_approve: candidate.autoApprove,
+        auth_epoch: current?.auth_epoch ?? 0, policy_revision: current?.policy_revision ?? 0,
+        permissions: current?.permissions ?? [...DEFAULT_PERMISSIONS], project_ids: current?.project_ids ?? ['*'],
+        label: current?.label ?? null, first_seen_at: current?.first_seen_at ?? timestamp, last_seen_at: timestamp
+      }
       await writePairDocument(this.path, { schema_version: 2, revision: document.revision + 1, clients: [...clients, record] })
       this.#candidates.delete(requestId)
     })
     await this.reload()
     return this.status(metadata)
   }
+
   status(metadata: grpc.Metadata): Readonly<Record<string, unknown>> {
     if (!this.#available) throw serviceError('AUTHORIZATION_UNAVAILABLE', grpc.status.UNAVAILABLE)
     const client = claimedClient(metadata)
@@ -178,41 +203,67 @@ export class ExecutorAccess {
     const record = this.#records.get(client.clientId)
     if (!record) return { client_id: client.clientId, status: 'unknown', auth_epoch: 0, policy_revision: 0 }
     if (canPairAgain(record)) return { client_id: client.clientId, status: 'reset', auth_epoch: record.auth_epoch, policy_revision: record.policy_revision }
-    if (!matches(record.credentialHash, metadataText(metadata, 'x-lens-core-credential'))) return { client_id: client.clientId, status: record.state === 'revoked' ? 'revoked' : 'recovery_required', auth_epoch: record.auth_epoch, policy_revision: record.policy_revision }
+    if (!matches(record.credentialHash, metadataText(metadata, 'x-lens-core-credential'))) {
+      return { client_id: client.clientId, status: record.state === 'revoked' ? 'revoked' : 'recovery_required', auth_epoch: record.auth_epoch, policy_revision: record.policy_revision }
+    }
     return { client_id: client.clientId, status: record.state, auth_epoch: record.auth_epoch, policy_revision: record.policy_revision }
   }
+}
+
+function sameStringList(left: readonly string[], right: readonly string[]): boolean {
+  if (left.length !== right.length) return false
+  for (let i = 0; i < left.length; i++) if (left[i] !== right[i]) return false
+  return true
 }
 
 function matches(hash: string | null, token: string): boolean {
   return hash !== null && tokenPattern.test(token) && timingSafeEqual(Buffer.from(hash, 'hex'), Buffer.from(digest(token), 'hex'))
 }
+
 function parsePairDocument(source: string): PairDocument {
   const value: unknown = JSON.parse(source)
-  if (!value || typeof value !== 'object' || !('clients' in value) || !Array.isArray(value.clients)) throw new Error('Invalid pairing document.')
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid pairing document.')
   const doc = value as Record<string, unknown>
-  if ((doc.schema_version !== 2 || !Number.isSafeInteger(doc.revision) || Number(doc.revision) < 0)) throw new Error('Invalid pairing revision.')
+  if (!Array.isArray(doc.clients)) throw new Error('Invalid pairing document.')
+  if (doc.schema_version !== 2 || !Number.isSafeInteger(doc.revision) || (doc.revision as number) < 0) throw new Error('Invalid pairing revision.')
   const seen = new Set<string>()
-  const clients = value.clients.map((raw: unknown): PairRecord => {
-    if (!raw || typeof raw !== 'object') throw new Error('Invalid pairing record.')
+  const clients = (doc.clients as unknown[]).map((raw: unknown): PairRecord => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid pairing record.')
     const entry = raw as Record<string, unknown>
-    if (typeof entry.client_id !== 'string' || seen.has(entry.client_id) || !['native', 'browser'].includes(String(entry.client_kind))) throw new Error('Invalid pairing identity.')
+    const clientKind = entry.client_kind
+    if (typeof entry.client_id !== 'string' || seen.has(entry.client_id) || (clientKind !== 'native' && clientKind !== 'browser')) {
+      throw new Error('Invalid pairing identity.')
+    }
     seen.add(entry.client_id)
     const state = entry.state
     const hash = entry.credentialHash ?? null
-    if (!['pending', 'active', 'revoked'].includes(String(state)) || (hash !== null && (typeof hash !== 'string' || !/^[a-f0-9]{64}$/u.test(hash)))) throw new Error('Invalid pairing credential.')
-    if (((state === 'active') !== (entry.isVerified === true))) throw new Error('Inconsistent pairing state.')
+    if ((state !== 'pending' && state !== 'active' && state !== 'revoked')
+      || (hash !== null && (typeof hash !== 'string' || !/^[a-f0-9]{64}$/u.test(hash)))) {
+      throw new Error('Invalid pairing credential.')
+    }
+    if ((state === 'active') !== (entry.isVerified === true)) throw new Error('Inconsistent pairing state.')
+    if (state === 'active' && hash === null) throw new Error('Active pairing record requires a credential.')
     const permissions = entry.permissions
     const projectIds = entry.project_ids
-    if (!Array.isArray(permissions) || permissions.some(item => typeof item !== 'string') || !Array.isArray(projectIds) || projectIds.some(item => typeof item !== 'string')) throw new Error('Invalid pairing permissions.')
+    if (!Array.isArray(permissions) || permissions.some(item => typeof item !== 'string') || !Array.isArray(projectIds) || projectIds.some(item => typeof item !== 'string')) {
+      throw new Error('Invalid pairing permissions.')
+    }
     const epoch = entry.auth_epoch, revision = entry.policy_revision
-    if (!Number.isSafeInteger(epoch) || Number(epoch) < 0 || !Number.isSafeInteger(revision) || Number(revision) < 0) throw new Error('Invalid pairing version.')
+    if (!Number.isSafeInteger(epoch) || (epoch as number) < 0 || !Number.isSafeInteger(revision) || (revision as number) < 0) {
+      throw new Error('Invalid pairing version.')
+    }
     const nullable = (field: string): string | null => typeof entry[field] === 'string' ? entry[field] : null
-    return { client_id: entry.client_id, client_kind: entry.client_kind as 'native' | 'browser', state: state as PairRecord['state'], isVerified: entry.isVerified === true,
-      credentialHash: hash, request_id: nullable('request_id'), request_expires_at: nullable('request_expires_at'), auto_approve: entry.auto_approve === true,
-      auth_epoch: Number(epoch), policy_revision: Number(revision), permissions, project_ids: projectIds, mac: nullable('mac'), hardware_id: nullable('hardware_id'), browser_fingerprint: nullable('browser_fingerprint'),
-      label: nullable('label'), first_seen_at: nullable('first_seen_at') ?? new Date().toISOString(), last_seen_at: nullable('last_seen_at') ?? new Date().toISOString() }
+    const requestExpiresAt = nullable('request_expires_at')
+    if (requestExpiresAt !== null && !Number.isFinite(Date.parse(requestExpiresAt))) throw new Error('Invalid pairing expiry.')
+    return {
+      client_id: entry.client_id, client_kind: clientKind, state, isVerified: entry.isVerified === true,
+      credentialHash: hash, request_id: nullable('request_id'), request_expires_at: requestExpiresAt, auto_approve: entry.auto_approve === true,
+      auth_epoch: epoch as number, policy_revision: revision as number, permissions: permissions as string[], project_ids: projectIds as string[],
+      mac: nullable('mac'), hardware_id: nullable('hardware_id'), browser_fingerprint: nullable('browser_fingerprint'),
+      label: nullable('label'), first_seen_at: nullable('first_seen_at') ?? new Date().toISOString(), last_seen_at: nullable('last_seen_at') ?? new Date().toISOString()
+    }
   })
-  return { schema_version: 2, revision: Number(doc.revision), clients }
+  return { schema_version: 2, revision: doc.revision as number, clients }
 }
 
 function expiredPending(record: PairRecord): boolean {
